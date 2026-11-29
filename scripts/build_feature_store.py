@@ -183,17 +183,28 @@ def _free_weather(rows: list[dict[str, Any]], icao: str, cut_epoch: float) -> di
     return select_cut_time_metar(candidates, cut_epoch)
 
 
-def _build_feature_store_free(dry_run: bool, reset: bool, force: bool) -> int:
-    """Materialize feature rows into the routed feature_store backend."""
+def build_features_from_source(
+    source_group: str = "derived",
+    *,
+    dry_run: bool = False,
+    reset: bool = False,
+    force: bool = False,
+) -> int:
+    """Transform routed source rows into ``feature_store`` feature rows.
+
+    Rows from ``ops``/``raw``/``derived`` are read transiently with ``iterate``
+    on their owning backend and the features are computed in memory. Only the
+    result rows go to ``feature_store``; the source group is never written to
+    and no source row is duplicated into the destination.
+    """
     checkpoints = _backend("checkpoints")
     if checkpoints.get_checkpoint(CHECKPOINT_COLLECTION, "done") and not (force or reset):
         logger.info("Checkpoint exists: feature_store already built. Use --force to rebuild.")
         return 0
 
-    derived = _backend("derived")
-    source = derived.query("derived", {}, (), 100000)
+    source_rows = list(_backend(source_group).iterate(source_group, {}, PAGE_SIZE))
     departures = [
-        row for row in source
+        row for row in source_rows
         if row.get("flight_type") == "departures" or row.get("_entity") == "departures"
     ]
     logger.info("Deduped departures: %d flights", len(departures))
@@ -221,14 +232,14 @@ def _build_feature_store_free(dry_run: bool, reset: bool, force: bool) -> int:
         if not (0 <= sched_dt.hour <= 23 and 1 <= sched_dt.isoweekday() <= 7):
             continue
 
-        weather = _free_weather(source, icao, scheduled_to_cut_epoch(scheduled_local))
+        weather = _free_weather(source_rows, icao, scheduled_to_cut_epoch(scheduled_local))
         rows.append({
             "aena_airport_iata": airport_iata,
             "flight_number": flight_number,
             "flight_type": flight_type,
             "scheduled_local": scheduled_local,
-            "hora_vuelo": sched_dt.hour,
-            "dia_semana": sched_dt.isoweekday(),
+            "hora_vuelo": int(sched_dt.hour),
+            "dia_semana": int(sched_dt.isoweekday()),
             "airline_iata": flight.get("airline_iata"),
             "other_airport_iata": flight.get("other_airport_iata"),
             "temperatura_metar": weather.get("temp") if weather else None,
@@ -249,6 +260,11 @@ def _build_feature_store_free(dry_run: bool, reset: bool, force: bool) -> int:
     checkpoints.set_checkpoint(CHECKPOINT_COLLECTION, "done", True)
     logger.info("Feature store: %d rows inserted", inserted)
     return inserted
+
+
+def _build_feature_store_free(dry_run: bool, reset: bool, force: bool) -> int:
+    """Materialize computed features into the routed feature_store backend."""
+    return build_features_from_source(dry_run=dry_run, reset=reset, force=force)
 
 
 def _resolve_icao(iata: str, pg_conn: Any) -> str | None:

@@ -119,6 +119,22 @@ def _write_free_aggregates(rows: list[dict[str, Any]], target_date: date_type) -
     return _backend("derived").write_aggregate("derived", aggregates, ("day",))
 
 
+def build_daily_aggregates(
+    target_date: date_type, *, explicit_date: bool = False
+) -> int:
+    """Transform one day of ``ops`` rows into a single ``derived`` aggregate.
+
+    The source rows are read transiently with the routed input backend; only the
+    aggregate computed in memory is persisted. ``write_raw``/``upsert_entity``
+    are never called on the source group during this transformation.
+    """
+    rows = _free_rows_for_date(_backend("ops"), target_date, explicit_date)
+    logger.info("--- Fecha %s: %d docs en Silver (ops) ---", target_date, len(rows))
+    if not rows:
+        return 0
+    return _write_free_aggregates(rows, target_date)
+
+
 def _main_free(args: argparse.Namespace) -> int:
     ops = _backend("ops")
     if args.date:
@@ -148,15 +164,14 @@ def _main_free(args: argparse.Namespace) -> int:
 
     total_flights = 0
     for target_date in pending_dates:
-        rows = _free_rows_for_date(ops, target_date, explicit_date=bool(args.date))
-        logger.info("--- Fecha %s: %d docs en Silver (ops) ---", target_date, len(rows))
         if args.dry_run:
+            rows = _free_rows_for_date(ops, target_date, explicit_date=bool(args.date))
+            logger.info("--- Fecha %s: %d docs en Silver (ops) ---", target_date, len(rows))
             total_flights += len(rows)
             continue
-        if not rows:
-            continue
-        total_flights += _write_free_aggregates(rows, target_date)
-        _mark_free_gold_date(target_date)
+        if build_daily_aggregates(target_date, explicit_date=bool(args.date)):
+            total_flights += 1
+            _mark_free_gold_date(target_date)
 
     logger.info(
         "SILVER→GOLD COMPLETADO (free): %d fechas, %d vuelos",
