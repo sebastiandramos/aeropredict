@@ -5,8 +5,8 @@ concrete adapter. ``medallion`` keeps the current pipeline behaviour; ``free``
 resolves the owner of each table group from ``FREE_ROUTES`` (see
 :mod:`aeropredict.storage_config`). Concrete adapters are wired in lazily so
 that importing this module never loads a pymongo, libSQL, MotherDuck or Neon
-client. The Atlas adapter is the real one; the other free backends stay as
-placeholders until their own tasks wire them in.
+client. Atlas, MotherDuck and Neon use their real adapters; Turso stays as a
+placeholder until its own task wires it in.
 """
 
 from __future__ import annotations
@@ -112,42 +112,47 @@ class TursoBackend(_BackendPlaceholder):
         super().__init__("turso")
 
 
-class MotherDuckBackend(_BackendPlaceholder):
-    """Placeholder for the MotherDuck adapter."""
-
-    def __init__(self) -> None:
-        super().__init__("motherduck")
-
-
-class NeonBackend(_BackendPlaceholder):
-    """Placeholder for the optional Neon adapter."""
-
-    def __init__(self) -> None:
-        super().__init__("neon")
-
-
 _backends: dict[tuple[str, str], StorageBackend] = {}
 
 
 def __getattr__(name: str) -> object:
-    """Expose the real Atlas adapter only when it is first requested."""
+    """Expose the real adapters only when they are first requested."""
     if name == "AtlasBackend":
         from aeropredict.storage_atlas import AtlasBackend as RealAtlasBackend
 
         return RealAtlasBackend
+    if name == "MotherDuckBackend":
+        from aeropredict.storage_motherduck import MotherDuckBackend as RealMotherDuckBackend
+
+        return RealMotherDuckBackend
+    if name == "NeonBackend":
+        from aeropredict.storage_neon import NeonBackend as RealNeonBackend
+
+        return RealNeonBackend
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _free_backend_builder(backend_name: str) -> Callable[[], StorageBackend]:
     """Resolve a free backend constructor without importing its client here."""
+    module = sys.modules[__name__]
+
+    def make_motherduck() -> StorageBackend:
+        builder: Callable[..., StorageBackend] = module.MotherDuckBackend
+        # Credentials are re-checked in _connect(), before the first operation.
+        return builder(validate_credentials=False)
+
+    def make_neon() -> StorageBackend:
+        builder: Callable[..., StorageBackend] = module.NeonBackend
+        return builder(validate_credentials=False)
+
     builders: dict[str, Callable[[], StorageBackend]] = {
         "turso": TursoBackend,
-        "motherduck": MotherDuckBackend,
-        "neon": NeonBackend,
+        "motherduck": make_motherduck,
+        "neon": make_neon,
     }
     builder = builders.get(backend_name)
     if builder is None and backend_name == "atlas":
-        builder = getattr(sys.modules[__name__], "AtlasBackend", None)
+        builder = getattr(module, "AtlasBackend", None)
     if builder is None:
         raise ValueError(f"Unsupported storage backend {backend_name!r}")
     return builder
