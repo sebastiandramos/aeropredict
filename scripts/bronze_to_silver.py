@@ -80,6 +80,101 @@ CHECKPOINT_COLLECTION_EUROCONTROL = "bronze_to_silver_eurocontrol"
 CHECKPOINT_COLLECTION_NOTAM = "bronze_to_silver_notam"
 logger = logging.getLogger("bronze_to_silver")
 
+_FLIGHT_KEYS = ("icao24", "first_seen", "callsign")
+_ENTITY_KEYS = {
+    "weather": ("airport_code", "timestamp"),
+    "aena_infovuelos": ("_id",),
+    "metar": ("icao_id", "obs_time"),
+    "holidays": ("source", "subdivision", "date"),
+    "eurocontrol_pru": ("source_file", "year"),
+    "notam": ("snapshot_at", "layer"),
+}
+
+
+def _is_free_mode() -> bool:
+    from aeropredict.storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str):
+    """Resolve the owning backend only when it is actually needed."""
+    from aeropredict.storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
+def _get_checkpoint_values(collection: str) -> set[str]:
+    if not _is_free_mode():
+        return get_checkpoint_set(collection)
+    value = _backend("checkpoints").get_checkpoint(collection, "dates_done")
+    return set(value) if isinstance(value, list) else set()
+
+
+def _add_checkpoint_value(collection: str, value: str) -> None:
+    if not _is_free_mode():
+        add_to_checkpoint_set(collection, value)
+        return
+    backend = _backend("checkpoints")
+    current = list(_get_checkpoint_values(collection))
+    if value not in current:
+        current.append(value)
+    backend.set_checkpoint(collection, "dates_done", current)
+
+
+def _write_silver_entity(name: str, docs: list[dict[str, Any]]) -> int:
+    """Write transformed documents to exactly one backend."""
+    if _is_free_mode():
+        return _backend("ops").upsert_entity("ops", docs, _ENTITY_KEYS[name])
+    if name == "weather":
+        return write_weather(docs)
+    if name == "aena_infovuelos":
+        return write_aena_infovuelos(docs)
+    if name == "metar":
+        return write_metar(docs)
+    if name == "holidays":
+        return write_holidays(docs)
+    if name == "eurocontrol_pru":
+        return write_eurocontrol_pru(docs)
+    if name == "notam":
+        return write_notam(docs)
+    raise ValueError(f"Unknown Silver entity {name!r}")
+
+
+def _flights_from_raw_rows(rows: list[dict[str, Any]]) -> list[Flight]:
+    """Parse raw OpenSky responses held by the routed ``raw`` backend."""
+    all_flights: list[Flight] = []
+    for row in rows:
+        response = row.get("response")
+        if not response:
+            continue
+        try:
+            all_flights.extend(parse_flight_list(json.loads(response)))
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            logger.warning("Error parseando fila raw: %s", exc)
+
+    seen: set[tuple[str, int | None, str | None]] = set()
+    deduped: list[Flight] = []
+    for flight in all_flights:
+        key = (
+            flight.icao24,
+            int(flight.first_seen.timestamp()) if flight.first_seen else None,
+            flight.callsign,
+        )
+        if key not in seen:
+            seen.add(key)
+            deduped.append(flight)
+    return deduped
+
+
+def _raw_flight_dates() -> list[date_type]:
+    rows = _backend("raw").query("raw", {}, ("ingestion_date",), 100000)
+    return sorted({
+        date_type.fromisoformat(str(row["ingestion_date"])[:10])
+        for row in rows
+        if row.get("ingestion_date")
+    })
+
 
 def _build_weather_docs(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Construye documentos meteorológicos para MongoDB a partir de un payload Bronze.
@@ -760,8 +855,8 @@ def _process_aena_hours(
             if dry_run:
                 logger.info("hour=%s rows=%d (dry-run)", hour_key, len(docs))
                 continue
-            write_aena_infovuelos(docs)
-            add_to_checkpoint_set(CHECKPOINT_COLLECTION_AENA, hour_key)
+            _write_silver_entity("aena_infovuelos", docs)
+            _add_checkpoint_value(CHECKPOINT_COLLECTION_AENA, hour_key)
         except Exception as exc:
             failures += 1
             logger.error("Error procesando hora AENA %s: %s", hour_key, exc)
@@ -791,7 +886,7 @@ def _process_metar_rows(
             continue
         by_hour.setdefault(hour_key, []).append(row)
 
-    checkpointed = get_checkpoint_set(CHECKPOINT_COLLECTION_METAR)
+    checkpointed = _get_checkpoint_values(CHECKPOINT_COLLECTION_METAR)
     failures = 0
     for hour_key in sorted(by_hour):
         if hour_key in checkpointed:
@@ -805,8 +900,8 @@ def _process_metar_rows(
                     hour_key, len(hour_rows), len(docs),
                 )
                 continue
-            write_metar(docs)
-            add_to_checkpoint_set(CHECKPOINT_COLLECTION_METAR, hour_key)
+            _write_silver_entity("metar", docs)
+            _add_checkpoint_value(CHECKPOINT_COLLECTION_METAR, hour_key)
         except Exception as exc:
             failures += 1
             logger.error("Error procesando hora METAR %s: %s", hour_key, exc)
@@ -838,7 +933,7 @@ def _process_holidays_rows(
             continue
         by_year.setdefault(f"{source}_{year}", []).append(row)
 
-    checkpointed = get_checkpoint_set(CHECKPOINT_COLLECTION_HOLIDAYS)
+    checkpointed = _get_checkpoint_values(CHECKPOINT_COLLECTION_HOLIDAYS)
     failures = 0
     for key in sorted(by_year):
         if key in checkpointed:
@@ -852,8 +947,8 @@ def _process_holidays_rows(
                     key, len(group_rows), len(docs),
                 )
                 continue
-            write_holidays(docs)
-            add_to_checkpoint_set(CHECKPOINT_COLLECTION_HOLIDAYS, key)
+            _write_silver_entity("holidays", docs)
+            _add_checkpoint_value(CHECKPOINT_COLLECTION_HOLIDAYS, key)
         except Exception as exc:
             failures += 1
             logger.error("Error procesando festivos %s: %s", key, exc)
@@ -884,7 +979,7 @@ def _process_eurocontrol_rows(
             continue
         by_key.setdefault(f"{filename}_{year}", []).append(row)
 
-    checkpointed = get_checkpoint_set(CHECKPOINT_COLLECTION_EUROCONTROL)
+    checkpointed = _get_checkpoint_values(CHECKPOINT_COLLECTION_EUROCONTROL)
     failures = 0
     for key in sorted(by_key):
         if key in checkpointed:
@@ -898,8 +993,8 @@ def _process_eurocontrol_rows(
                     key, len(group_rows), len(docs),
                 )
                 continue
-            write_eurocontrol_pru(docs)
-            add_to_checkpoint_set(CHECKPOINT_COLLECTION_EUROCONTROL, key)
+            _write_silver_entity("eurocontrol_pru", docs)
+            _add_checkpoint_value(CHECKPOINT_COLLECTION_EUROCONTROL, key)
         except Exception as exc:
             failures += 1
             logger.error("Error procesando EUROCONTROL %s: %s", key, exc)
@@ -928,7 +1023,7 @@ def _process_notam_rows(
             continue
         by_snapshot.setdefault(str(snapshot_at), []).append(row)
 
-    checkpointed = get_checkpoint_set(CHECKPOINT_COLLECTION_NOTAM)
+    checkpointed = _get_checkpoint_values(CHECKPOINT_COLLECTION_NOTAM)
     failures = 0
     for key in sorted(by_snapshot):
         if key in checkpointed:
@@ -942,8 +1037,8 @@ def _process_notam_rows(
                     key, len(snapshot_rows), len(docs),
                 )
                 continue
-            write_notam(docs)
-            add_to_checkpoint_set(CHECKPOINT_COLLECTION_NOTAM, key)
+            _write_silver_entity("notam", docs)
+            _add_checkpoint_value(CHECKPOINT_COLLECTION_NOTAM, key)
         except Exception as exc:
             failures += 1
             logger.error("Error procesando NOTAM %s: %s", key, exc)
@@ -960,6 +1055,10 @@ def main(argv: list[str] | None = None) -> int:
     logger.info("Delta root: %s", delta_root)
     logger.info("=" * 60)
 
+    free = _is_free_mode()
+    raw_backend = _backend("raw") if free else None
+    ops_backend = _backend("ops") if free else None
+
     exit_code = 0
 
     # Determinar fechas a procesar (OpenSky)
@@ -968,7 +1067,7 @@ def main(argv: list[str] | None = None) -> int:
         target_date = date_type.fromisoformat(args.date)
         logger.info("Fecha específica: %s", target_date)
     else:
-        dates = _get_bronze_dates(delta_root)
+        dates = _raw_flight_dates() if free else _get_bronze_dates(delta_root)
         if not dates:
             logger.warning("No hay datos en Bronze para procesar")
         else:
@@ -980,12 +1079,18 @@ def main(argv: list[str] | None = None) -> int:
     # Ruta OpenSky + weather (sin cambios de comportamiento)
     if target_date is not None:
         # Checkpoint: saltar si la fecha ya fue procesada a Silver
-        processed_dates = get_checkpoint_set(CHECKPOINT_COLLECTION)
+        processed_dates = _get_checkpoint_values(CHECKPOINT_COLLECTION)
         if str(target_date) in processed_dates:
             logger.info("%s ya procesado a Silver (checkpoint), saltando", target_date)
         else:
-            # Leer y parsear vuelos
-            flights = _read_bronze_flights(delta_root, target_date, dry_run=args.dry_run)
+            # Leer y parsear vuelos desde el backend propietario de ``raw``.
+            if free and raw_backend is not None:
+                raw_rows = raw_backend.query(
+                    "raw", {"ingestion_date": str(target_date)}, ("response",), 100000
+                )
+                flights = _flights_from_raw_rows(raw_rows)
+            else:
+                flights = _read_bronze_flights(delta_root, target_date, dry_run=args.dry_run)
 
             # Leer y parsear weather
             weather_docs = _read_bronze_weather(delta_root, target_date)
@@ -1028,12 +1133,22 @@ def main(argv: list[str] | None = None) -> int:
                 # Escribir a Silver (MongoDB)
                 try:
                     if flights:
-                        n_flights = write_flights_silver(flights)
+                        if free and ops_backend is not None:
+                            n_flights = ops_backend.upsert_entity(
+                                "ops", [_flight_to_doc(f) for f in flights], _FLIGHT_KEYS
+                            )
+                        else:
+                            n_flights = write_flights_silver(flights)
                         logger.info("Silver (MongoDB): %d vuelos insertados", n_flights)
                     if weather_docs:
-                        n_weather = write_weather(weather_docs)
+                        if free and ops_backend is not None:
+                            n_weather = ops_backend.upsert_entity(
+                                "ops", weather_docs, _ENTITY_KEYS["weather"]
+                            )
+                        else:
+                            n_weather = write_weather(weather_docs)
                         logger.info("Silver (MongoDB): %d weather docs insertados", n_weather)
-                    add_to_checkpoint_set(CHECKPOINT_COLLECTION, str(target_date))
+                    _add_checkpoint_value(CHECKPOINT_COLLECTION, str(target_date))
 
                     logger.info("=" * 60)
                     logger.info(
@@ -1051,7 +1166,7 @@ def main(argv: list[str] | None = None) -> int:
         window_days=args.aena_window_days,
         date_override=args.date,
     )
-    checkpointed_hours = get_checkpoint_set(CHECKPOINT_COLLECTION_AENA)
+    checkpointed_hours = _get_checkpoint_values(CHECKPOINT_COLLECTION_AENA)
     pending = [
         h for h in pending_hours
         if h.strftime("%Y-%m-%dT%H:00") not in checkpointed_hours

@@ -58,6 +58,113 @@ _FIELD_MAP: dict[str, str] = {
     "arrival_airport_candidates_count": "arrival_airport_candidates_count",
 }
 
+
+def _is_free_mode() -> bool:
+    from aeropredict.storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str):
+    """Resolve the owning backend only when it is actually needed."""
+    from aeropredict.storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
+def _free_gold_dates() -> set[date_type]:
+    value = _backend("checkpoints").get_checkpoint(CHECKPOINT_COLLECTION, "dates_done")
+    if not isinstance(value, list):
+        return set()
+    dates: set[date_type] = set()
+    for item in value:
+        try:
+            dates.add(date_type.fromisoformat(str(item)[:10]))
+        except ValueError:
+            continue
+    return dates
+
+
+def _mark_free_gold_date(target_date: date_type) -> None:
+    dates = sorted(_free_gold_dates() | {target_date})
+    _backend("checkpoints").set_checkpoint(
+        CHECKPOINT_COLLECTION, "dates_done", [d.isoformat() for d in dates]
+    )
+
+
+def _free_rows_for_date(
+    ops: Any, target_date: date_type, explicit_date: bool
+) -> list[dict[str, Any]]:
+    rows = ops.query("ops", {"flight_date": target_date.isoformat()}, (), 100000)
+    selected: list[dict[str, Any]] = []
+    for row in rows:
+        value = row.get("flight_date")
+        if value is None:
+            if explicit_date:
+                selected.append(row)
+            continue
+        if isinstance(value, datetime):
+            value = value.date()
+        if isinstance(value, date_type):
+            if value == target_date:
+                selected.append(row)
+        elif str(value)[:10] == target_date.isoformat():
+            selected.append(row)
+    return selected
+
+
+def _write_free_aggregates(rows: list[dict[str, Any]], target_date: date_type) -> int:
+    """Write only the in-memory aggregate to ``derived`` (no source-row copy)."""
+    aggregates = [{"day": target_date.isoformat(), "total": len(rows)}]
+    return _backend("derived").write_aggregate("derived", aggregates, ("day",))
+
+
+def _main_free(args: argparse.Namespace) -> int:
+    ops = _backend("ops")
+    if args.date:
+        pending_dates = [date_type.fromisoformat(args.date)]
+    else:
+        source_dates: set[date_type] = set()
+        for row in ops.query("ops", {}, ("flight_date",), 100000):
+            value = row.get("flight_date")
+            if value is None:
+                continue
+            if isinstance(value, datetime):
+                value = value.date()
+            try:
+                parsed = (
+                    value
+                    if isinstance(value, date_type)
+                    else date_type.fromisoformat(str(value)[:10])
+                )
+                source_dates.add(parsed)
+            except ValueError:
+                continue
+        pending_dates = sorted(source_dates - _free_gold_dates())
+
+    if not pending_dates:
+        logger.info("No hay fechas pendientes en Silver para procesar")
+        return 0
+
+    total_flights = 0
+    for target_date in pending_dates:
+        rows = _free_rows_for_date(ops, target_date, explicit_date=bool(args.date))
+        logger.info("--- Fecha %s: %d docs en Silver (ops) ---", target_date, len(rows))
+        if args.dry_run:
+            total_flights += len(rows)
+            continue
+        if not rows:
+            continue
+        total_flights += _write_free_aggregates(rows, target_date)
+        _mark_free_gold_date(target_date)
+
+    logger.info(
+        "SILVER→GOLD COMPLETADO (free): %d fechas, %d vuelos",
+        len(pending_dates), total_flights,
+    )
+    return 0
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Script 3/5: Procesa Silver (MongoDB) → Gold (PostgreSQL)",
@@ -113,6 +220,10 @@ def main(argv: list[str] | None = None) -> int:
     logger.info("=" * 60)
     logger.info("Script 3/5: Silver → Gold (flights)")
     logger.info("=" * 60)
+
+    if _is_free_mode():
+        logger.info("Storage: free")
+        return _main_free(args)
 
     # Early exit: --dry-run + --date no requiere conexión a BD
     if args.dry_run and args.date:

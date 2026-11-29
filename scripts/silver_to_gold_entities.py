@@ -12,6 +12,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 from datetime import UTC, datetime, timedelta
@@ -50,6 +51,80 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("silver_to_gold_entities")
+
+
+def _is_free_mode() -> bool:
+    from aeropredict.storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str):
+    """Resolve the owning backend only when it is actually needed."""
+    from aeropredict.storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
+def _free_entity_name(row: dict[str, Any]) -> str:
+    """Tag an ops row with its entity when the source has no explicit tag."""
+    tag = row.get("_entity")
+    if tag:
+        return str(tag)
+    if "typecode" in row or "manufacturer" in row or "registration" in row:
+        return "aircraft"
+    if "airport_code" in row:
+        return "weather"
+    if "flight_number" in row or "aena_airport_iata" in row:
+        return "aena_infovuelos"
+    if "icao_id" in row or "raw_ob" in row:
+        return "metar"
+    if "country_code" in row or "local_name" in row:
+        return "holidays"
+    if "source_file" in row:
+        return "eurocontrol_pru"
+    if "feature" in row or "layer" in row:
+        return "notam"
+    if "ident" in row or "iata_code" in row:
+        return "airports"
+    if "airport_ident" in row or "le_ident" in row:
+        return "runways"
+    return "flights"
+
+
+def _free_derived_rows(ops: Any) -> list[dict[str, Any]]:
+    """Prepare ops rows for the derived backend without copying them verbatim."""
+    rows: list[dict[str, Any]] = []
+    for doc in ops.iterate("ops", {}, 2000):
+        row = dict(doc)
+        row["_entity"] = _free_entity_name(row)
+        row["_row_key"] = json.dumps(row, sort_keys=True, default=str)
+        rows.append(row)
+    return rows
+
+
+def _main_free(args: argparse.Namespace) -> int:
+    ops = _backend("ops")
+    if args.dry_run:
+        logger.info(
+            "DRY RUN: ops=%d derived=%d",
+            ops.count("ops", {}),
+            _backend("derived").count("derived", {}),
+        )
+        return 0
+
+    rows = _free_derived_rows(ops)
+    written = 0
+    if rows:
+        written = _backend("derived").write_aggregate(
+            "derived", rows, ("_entity", "_row_key")
+        )
+    _backend("checkpoints").set_checkpoint(
+        CHECKPOINT_COLLECTION, "entities_synced", written
+    )
+    logger.info("SINCRONIZACIÓN COMPLETADA (free): %d filas", written)
+    return 0
+
 
 # Campos relevantes de flights en MongoDB
 FLIGHTS_FIELDS = {
@@ -338,6 +413,10 @@ def main(argv: list[str] | None = None) -> int:
         "aena_infovuelos, metar, holidays, eurocontrol_pru, notam, airports, runways)"
     )
     logger.info("=" * 60)
+
+    if _is_free_mode():
+        logger.info("Storage: free")
+        return _main_free(args)
 
     # -- Conexión --
     logger.info("Conectando a MongoDB...")

@@ -152,6 +152,104 @@ def scheduled_to_cut_epoch(scheduled_local: str) -> float:
 
 _IATA_ICAO_FALLBACK_SQL = "SELECT icao_code FROM gold.airports WHERE iata_code = %s"
 
+_FEATURE_KEYS = (
+    "aena_airport_iata",
+    "flight_number",
+    "flight_type",
+    "scheduled_local",
+)
+
+
+def _is_free_mode() -> bool:
+    from aeropredict.storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str):
+    """Resolve the owning backend only when it is actually needed."""
+    from aeropredict.storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
+def _free_weather(rows: list[dict[str, Any]], icao: str, cut_epoch: float) -> dict[str, Any] | None:
+    candidates = [
+        row for row in rows
+        if row.get("obs_time") is not None
+        and (row.get("icao_id") == icao or row.get("airport_code") == icao)
+    ]
+    candidates.sort(key=lambda row: float(row["obs_time"]))
+    return select_cut_time_metar(candidates, cut_epoch)
+
+
+def _build_feature_store_free(dry_run: bool, reset: bool, force: bool) -> int:
+    """Materialize feature rows into the routed feature_store backend."""
+    checkpoints = _backend("checkpoints")
+    if checkpoints.get_checkpoint(CHECKPOINT_COLLECTION, "done") and not (force or reset):
+        logger.info("Checkpoint exists: feature_store already built. Use --force to rebuild.")
+        return 0
+
+    derived = _backend("derived")
+    source = derived.query("derived", {}, (), 100000)
+    departures = [
+        row for row in source
+        if row.get("flight_type") == "departures" or row.get("_entity") == "departures"
+    ]
+    logger.info("Deduped departures: %d flights", len(departures))
+    if not departures:
+        return 0
+
+    rows: list[dict[str, Any]] = []
+    for flight in departures:
+        scheduled_local = flight.get("scheduled_local")
+        airport_iata = flight.get("aena_airport_iata")
+        flight_number = flight.get("flight_number")
+        flight_type = flight.get("flight_type")
+        if not scheduled_local or not airport_iata or not flight_number or not flight_type:
+            continue
+
+        icao = get_icao_for_iata(airport_iata)
+        if not icao:
+            continue
+        try:
+            sched_dt = datetime.fromisoformat(scheduled_local)
+        except (ValueError, TypeError):
+            continue
+        retraso = compute_retraso(scheduled_local, flight.get("estimated_local"))
+        retraso_cat = compute_retraso_10_min(retraso)
+        if not (0 <= sched_dt.hour <= 23 and 1 <= sched_dt.isoweekday() <= 7):
+            continue
+
+        weather = _free_weather(source, icao, scheduled_to_cut_epoch(scheduled_local))
+        rows.append({
+            "aena_airport_iata": airport_iata,
+            "flight_number": flight_number,
+            "flight_type": flight_type,
+            "scheduled_local": scheduled_local,
+            "hora_vuelo": sched_dt.hour,
+            "dia_semana": sched_dt.isoweekday(),
+            "airline_iata": flight.get("airline_iata"),
+            "other_airport_iata": flight.get("other_airport_iata"),
+            "temperatura_metar": weather.get("temp") if weather else None,
+            "punto_rocio_metar": weather.get("dewp") if weather else None,
+            "relh": weather.get("relh") if weather else None,
+            "retraso_minutos": retraso,
+            "retraso_10_min": retraso_cat,
+        })
+
+    if dry_run:
+        logger.info("Dry-run: %d rows ready to insert", len(rows))
+        return 0
+    if not rows:
+        logger.warning("No rows to insert")
+        return 0
+
+    inserted = _backend("feature_store").write_feature_row("feature_store", rows, _FEATURE_KEYS)
+    checkpoints.set_checkpoint(CHECKPOINT_COLLECTION, "done", True)
+    logger.info("Feature store: %d rows inserted", inserted)
+    return inserted
+
 
 def _resolve_icao(iata: str, pg_conn: Any) -> str | None:
     """Resolve IATA airport code to ICAO, with DB fallback."""
@@ -290,6 +388,9 @@ def build_feature_store(
     Returns:
         Number of rows inserted.
     """
+    if _is_free_mode():
+        return _build_feature_store_free(dry_run, reset, force)
+
     pg_conn = _get_conn()
 
     # -- Reconcile schema (auto-migrate a stale 28-column feature_store) --
@@ -552,7 +653,7 @@ def main() -> None:
 
     n = build_feature_store(dry_run=args.dry_run, reset=args.reset, force=args.force)
 
-    if n > 0 and not args.dry_run:
+    if n > 0 and not args.dry_run and not _is_free_mode():
         add_to_checkpoint_set(CHECKPOINT_COLLECTION, "done")
         logger.info("Checkpoint feature_store saved.")
 

@@ -15,6 +15,7 @@ Flujo:
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 import time
@@ -45,6 +46,72 @@ SPANISH_AIRPORT_CODES: list[str] = [
 ]
 
 MIN_CREDITS = 0
+
+
+def _is_free_mode() -> bool:
+    from aeropredict.storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str):
+    """Resolve the owning backend only when it is actually needed."""
+    from aeropredict.storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
+def _load_extract_checkpoints() -> dict[str, list[str]]:
+    """Read the date → airports checkpoint from the configured backend."""
+    if not _is_free_mode():
+        return get_checkpoint_dict(CHECKPOINT_COLLECTION)
+    rows = _backend("checkpoints").query(
+        "checkpoints", {"source": CHECKPOINT_COLLECTION}, ("key", "value"), 100000
+    )
+    checkpoints: dict[str, list[str]] = {}
+    for row in rows:
+        key = row.get("key")
+        value = row.get("value")
+        if key and isinstance(value, list):
+            checkpoints[str(key)] = [str(airport) for airport in value]
+    return checkpoints
+
+
+def _save_extract_checkpoint(collection_name: str, date_str: str, airports: list[str]) -> None:
+    if _is_free_mode():
+        _backend("checkpoints").set_checkpoint(collection_name, date_str, airports)
+    else:
+        save_checkpoint_dict_entry(collection_name, date_str, airports)
+
+
+def _write_raw_response(
+    endpoint: str, params: dict | None, payload: dict | list, delta_root: str
+) -> int:
+    """Write one raw API response to exactly one backend."""
+    if not payload:
+        return 0
+    if not _is_free_mode():
+        return write_raw(endpoint, params, payload, delta_root)
+    now = datetime.now(UTC)
+    row = {
+        "endpoint": endpoint,
+        "params": json.dumps(params, sort_keys=True) if params else "{}",
+        "response": json.dumps(payload, ensure_ascii=False),
+        "fetched_at": now.isoformat(),
+        "ingestion_date": str(now.date()),
+    }
+    return _backend("raw").write_raw(
+        "raw", [row], ("endpoint", "params", "ingestion_date")
+    )
+
+
+def _raw_dates() -> list[str]:
+    rows = _backend("raw").query("raw", {}, ("ingestion_date",), 100000)
+    return sorted({str(row["ingestion_date"])[:10] for row in rows if row.get("ingestion_date")})
+
+
+def _raw_count(date_str: str) -> int:
+    return _backend("raw").count("raw", {"ingestion_date": date_str})
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -88,9 +155,10 @@ def _extract_day(
     airports_done: list[str] = []
     errors: list[dict] = []
     delta_root = get_delta_root()
+    free = _is_free_mode()
 
     # Cargar checkpoint para saltar aeropuertos ya extraídos
-    cp = get_checkpoint_dict(CHECKPOINT_COLLECTION)
+    cp = _load_extract_checkpoints()
     date_str = str(target_date)
     already_extracted = set(cp.get(date_str, [])) if not force else set()
 
@@ -109,13 +177,15 @@ def _extract_day(
 
         if not dry_run:
             # --- Arrivals ---
-            if not force and is_airport_empty(delta_root, apt, target_date, "arrivals"):
+            if not force and not free and is_airport_empty(
+                delta_root, apt, target_date, "arrivals"
+            ):
                 logger.info("  %s: arrivals vacío (cache), saltando", apt)
             else:
                 try:
                     ep_a, params_a, raw_a = fetch_arrivals_raw(client, apt, day_start, day_end)
-                    write_raw(ep_a, params_a, raw_a, delta_root)
-                    if not raw_a:
+                    _write_raw_response(ep_a, params_a, raw_a, delta_root)
+                    if not raw_a and not free:
                         cache_empty_airport(delta_root, apt, target_date, "arrivals")
                 except Exception as e:
                     err = str(e)
@@ -127,13 +197,15 @@ def _extract_day(
                     errors.append({"airport": apt, "error": f"arrivals: {err}"})
 
             # --- Departures ---
-            if not force and is_airport_empty(delta_root, apt, target_date, "departures"):
+            if not force and not free and is_airport_empty(
+                delta_root, apt, target_date, "departures"
+            ):
                 logger.info("  %s: departures vacío (cache), saltando", apt)
             else:
                 try:
                     ep_d, params_d, raw_d = fetch_departures_raw(client, apt, day_start, day_end)
-                    write_raw(ep_d, params_d, raw_d, delta_root)
-                    if not raw_d:
+                    _write_raw_response(ep_d, params_d, raw_d, delta_root)
+                    if not raw_d and not free:
                         cache_empty_airport(delta_root, apt, target_date, "departures")
                 except Exception as e:
                     err = str(e)
@@ -196,10 +268,12 @@ def main(argv: list[str] | None = None) -> int:
     setup_daily_logger()
     args = _parse_args(argv)
     delta_root = get_delta_root()
+    free = _is_free_mode()
 
     logger.info("=" * 60)
     logger.info("Script 1/5: Extract → Bronze")
     logger.info("Dry-run: %s | Days: %d | Delta root: %s", args.dry_run, args.days, delta_root)
+    logger.info("Storage: %s", "free" if free else "medallion")
     if args.backfill:
         logger.info(
             "Mode: BACKFill (re-extract incomplete dates "
@@ -230,9 +304,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.backfill:
         # Backfill mode: re-extract incomplete dates AND missing dates
-        bronze_dates = set(_get_bronze_dates(delta_root))
+        bronze_dates = set(_raw_dates() if free else _get_bronze_dates(delta_root))
         # Checkpoint: which airports are done per date
-        cp = get_checkpoint_dict(CHECKPOINT_COLLECTION)
+        cp = _load_extract_checkpoints()
 
         # Determine date range
         if args.start_date:
@@ -265,7 +339,9 @@ def main(argv: list[str] | None = None) -> int:
                 missing = set(SPANISH_AIRPORT_CODES)
             else:
                 # Existing date: check completeness
-                row_count = _count_bronze_rows(delta_root, date_str)
+                row_count = (
+                    _raw_count(date_str) if free else _count_bronze_rows(delta_root, date_str)
+                )
                 cp_airports = set(cp.get(date_str, []))
                 missing = set(SPANISH_AIRPORT_CODES) - cp_airports
 
@@ -303,7 +379,7 @@ def main(argv: list[str] | None = None) -> int:
             all_errors.extend(result["errors"])
 
             if result["airports_done"]:
-                save_checkpoint_dict_entry(
+                _save_extract_checkpoint(
                     CHECKPOINT_COLLECTION,
                     result["date"],
                     result["airports_done"],
@@ -329,7 +405,7 @@ def main(argv: list[str] | None = None) -> int:
             all_errors.extend(result["errors"])
 
             if result["airports_done"]:
-                save_checkpoint_dict_entry(
+                _save_extract_checkpoint(
                     CHECKPOINT_COLLECTION,
                     result["date"],
                     result["airports_done"],
