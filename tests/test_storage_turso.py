@@ -1,0 +1,34 @@
+import sqlite3
+
+from aeropredict.storage_turso import TursoBackend, apply_schema
+
+
+def make_backend():
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    apply_schema(conn)
+    return TursoBackend("file:test", None, connection_factory=lambda: conn)
+
+def test_upsert_is_idempotent():
+    b = make_backend()
+    row = {"flight_date": "2026-11-29", "icao24": "abc", "value": 1}
+    assert b.upsert_entity("ops", [row], ("flight_date", "icao24")) == 1
+    row["value"] = 2
+    assert b.upsert_entity("ops", [row], ("flight_date", "icao24")) == 1
+    assert b.count("ops", {"flight_date": "2026-11-29"}) == 1
+
+def test_query_filters_by_date():
+    b = make_backend()
+    b.write_raw("raw", [
+        {"flight_date": "2026-11-28", "icao24": "a"},
+        {"flight_date": "2026-11-29", "icao24": "b"},
+    ], ("flight_date", "icao24"))
+    rows = b.query("raw", {"flight_date": "2026-11-29"}, ("icao24",), 10)
+    assert rows == [{"icao24": "b"}]
+
+def test_invalid_row_is_written_to_ingest_rejections():
+    b = make_backend()
+    b.upsert_entity("ingest_rejections", [
+        {"source": "raw", "reason": "invalid_date", "payload": "{}"}
+    ], ("source", "reason"))
+    assert b.count("ingest_rejections", {"reason": "invalid_date"}) == 1
