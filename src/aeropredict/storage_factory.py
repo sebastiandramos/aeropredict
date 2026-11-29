@@ -4,11 +4,14 @@ Callers obtain a backend with :func:`get_storage_backend` and never import a
 concrete adapter. ``medallion`` keeps the current pipeline behaviour; ``free``
 resolves the owner of each table group from ``FREE_ROUTES`` (see
 :mod:`aeropredict.storage_config`). Concrete adapters are wired in lazily so
-that importing this module never loads a libSQL, MotherDuck or Neon client.
+that importing this module never loads a pymongo, libSQL, MotherDuck or Neon
+client. The Atlas adapter is the real one; the other free backends stay as
+placeholders until their own tasks wire them in.
 """
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Iterator
 from typing import Protocol
 
@@ -102,13 +105,6 @@ class _BackendPlaceholder:
         raise _unimplemented(self.name)
 
 
-class AtlasBackend(_BackendPlaceholder):
-    """Placeholder for the Atlas M0 adapter; constructible without writing."""
-
-    def __init__(self) -> None:
-        super().__init__("atlas")
-
-
 class TursoBackend(_BackendPlaceholder):
     """Placeholder for the Turso/libSQL adapter."""
 
@@ -133,15 +129,25 @@ class NeonBackend(_BackendPlaceholder):
 _backends: dict[tuple[str, str], StorageBackend] = {}
 
 
+def __getattr__(name: str) -> object:
+    """Expose the real Atlas adapter only when it is first requested."""
+    if name == "AtlasBackend":
+        from aeropredict.storage_atlas import AtlasBackend as RealAtlasBackend
+
+        return RealAtlasBackend
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _free_backend_builder(backend_name: str) -> Callable[[], StorageBackend]:
     """Resolve a free backend constructor without importing its client here."""
     builders: dict[str, Callable[[], StorageBackend]] = {
-        "atlas": AtlasBackend,
         "turso": TursoBackend,
         "motherduck": MotherDuckBackend,
         "neon": NeonBackend,
     }
     builder = builders.get(backend_name)
+    if builder is None and backend_name == "atlas":
+        builder = getattr(sys.modules[__name__], "AtlasBackend", None)
     if builder is None:
         raise ValueError(f"Unsupported storage backend {backend_name!r}")
     return builder
