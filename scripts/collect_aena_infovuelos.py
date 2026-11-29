@@ -27,6 +27,34 @@ from aeropredict.sources.aena_infovuelos import (
 
 logger = logging.getLogger("collect_aena_infovuelos")
 
+_BRONZE_KEYS = ("source", "endpoint", "params")
+
+
+def _is_free_mode() -> bool:
+    from aeropredict.storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str):
+    """Resolve the owning backend only when it is actually needed."""
+    from aeropredict.storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
+def _write_free(params: dict[str, Any], flights: list[dict[str, Any]]) -> int:
+    """Write one AENA batch to ``ops`` in the configured backend."""
+    row = {
+        "source": "aena_infovuelos",
+        "endpoint": AENA_FLIGHTS_ENDPOINT,
+        "params": json.dumps(params, sort_keys=True, default=str),
+        "response": json.dumps(flights, ensure_ascii=False, default=str),
+        "fetched_at": datetime.now(UTC).isoformat(),
+    }
+    return _backend("ops").write_raw("ops", [row], _BRONZE_KEYS)
+
+
 CSV_COLUMNS = [
     "snapshot_at_utc",
     "source",
@@ -205,15 +233,20 @@ def collect(
         }
         json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Write raw batches to Bronze (Delta Lake)
+    # Write raw batches to the configured storage (Delta Lake in medallion).
+    free = _is_free_mode()
     for batch in raw_batches:
-        write_raw_json(
-            "aena_infovuelos",
-            AENA_FLIGHTS_ENDPOINT,
-            {"airport": batch["airport"], "flightType": batch["flight_type"]},
-            batch["flights"],
-            delta_root,
-        )
+        params = {"airport": batch["airport"], "flightType": batch["flight_type"]}
+        if free:
+            _write_free(params, batch["flights"])
+        else:
+            write_raw_json(
+                "aena_infovuelos",
+                AENA_FLIGHTS_ENDPOINT,
+                params,
+                batch["flights"],
+                delta_root,
+            )
 
     return {
         "csv_path": str(csv_path) if csv_path else None,

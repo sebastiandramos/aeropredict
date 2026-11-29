@@ -16,9 +16,10 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import json
 import logging
 import sys
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Any
 
 from aeropredict.opensky.config import get_delta_root
@@ -35,6 +36,46 @@ NAGER_BASE_URL = "https://date.nager.at/api/v4/Holidays"
 COUNTRY = "ES"
 
 CSV_HEADER = ["date", "localName", "name", "countryCode", "global", "counties", "types"]
+_BRONZE_KEYS = ("source", "endpoint", "params")
+
+
+def _is_free_mode() -> bool:
+    from aeropredict.storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str):
+    """Resolve the owning backend only when it is actually needed."""
+    from aeropredict.storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
+def _write_free(
+    source: str, endpoint: str, params: dict[str, Any], response: Any
+) -> int:
+    """Write one holidays response to ``ops`` in the configured backend."""
+    row = {
+        "source": source,
+        "endpoint": endpoint,
+        "params": json.dumps(params, sort_keys=True, default=str),
+        "response": json.dumps(response, ensure_ascii=False, default=str),
+        "fetched_at": datetime.now(UTC).isoformat(),
+    }
+    return _backend("ops").write_raw("ops", [row], _BRONZE_KEYS)
+
+
+def _row_exists(
+    source: str, endpoint: str, params: dict[str, Any], delta_root: str
+) -> bool:
+    if not _is_free_mode():
+        return table_row_exists(delta_root, source, endpoint, params)
+    expected = json.dumps(params, sort_keys=True, default=str)
+    rows = _backend("ops").query(
+        "ops", {"source": source, "endpoint": endpoint}, ("params",), 100000
+    )
+    return any(row.get("params") == expected for row in rows)
 
 
 def _holidays_to_csv(raw: list[dict[str, Any]]) -> str:
@@ -95,7 +136,7 @@ def collect_holidays(
 
         if dry_run:
             logger.info("  Nager: consultaría %s", nager_endpoint)
-        elif not force and table_row_exists(delta_root, NAGER_SOURCE, nager_endpoint, nager_params):
+        elif not force and _row_exists(NAGER_SOURCE, nager_endpoint, nager_params, delta_root):
             logger.info("  Nager %s: ya existe en Bronze (skip)", current_year)
             stats["nager_skipped"] += 1
         else:
@@ -104,13 +145,16 @@ def collect_holidays(
                 logger.warning("  Nager %s: respuesta vacía, saltando", current_year)
                 stats["errors"] += 1
             else:
-                write_raw_csv(
-                    NAGER_SOURCE,
-                    nager_endpoint,
-                    nager_params,
-                    _holidays_to_csv(data["raw"]),
-                    delta_root,
-                )
+                if _is_free_mode():
+                    _write_free(NAGER_SOURCE, nager_endpoint, nager_params, data["raw"])
+                else:
+                    write_raw_csv(
+                        NAGER_SOURCE,
+                        nager_endpoint,
+                        nager_params,
+                        _holidays_to_csv(data["raw"]),
+                        delta_root,
+                    )
                 logger.info(
                     "  Nager %s: %d festivos guardados en Bronze",
                     current_year, data["count"],
@@ -129,7 +173,12 @@ def collect_holidays(
                 logger.warning("  python-holidays %s: respuesta vacía, saltando", current_year)
                 stats["errors"] += 1
             else:
-                write_raw_snapshot(PYTHON_SOURCE, python_endpoint, python_params, data, delta_root)
+                if _is_free_mode():
+                    _write_free(PYTHON_SOURCE, python_endpoint, python_params, data["raw"])
+                else:
+                    write_raw_snapshot(
+                        PYTHON_SOURCE, python_endpoint, python_params, data, delta_root
+                    )
                 logger.info(
                     "  python-holidays %s: %d festivos (snapshot)",
                     current_year, data["count"],

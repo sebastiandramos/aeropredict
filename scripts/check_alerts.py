@@ -43,6 +43,61 @@ SEVERITY_MODERATE_MAX = 60
 _EARTH_RADIUS_KM = 6371.0
 _AIRLINE_RE = re.compile(r"^([A-Za-z]{2,3})")
 
+# Checkpoint que registra la última ejecución del cron (backend enrutado).
+_ALERTS_CHECKPOINT_SOURCE = "check_alerts"
+_ALERTS_CHECKPOINT_KEY = "last_run"
+
+
+def _is_free_mode() -> bool:
+    from aeropredict.storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str):
+    """Resolve the owning backend only when it is actually needed."""
+    from aeropredict.storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
+def _free_run_start() -> None:
+    """Leer estado del cron y predicciones previas desde los backends enrutados."""
+    last_run = _backend("checkpoints").get_checkpoint(
+        _ALERTS_CHECKPOINT_SOURCE, _ALERTS_CHECKPOINT_KEY
+    )
+    if last_run:
+        logger.info("Última ejecución de check_alerts: %s", last_run)
+    predictions = _backend("predictions").query("predictions", {}, ("request_id",), 1)
+    logger.debug("Predicciones previas en backend: %s", bool(predictions))
+
+
+def _free_mark_run(now: datetime) -> None:
+    _backend("checkpoints").set_checkpoint(
+        _ALERTS_CHECKPOINT_SOURCE, _ALERTS_CHECKPOINT_KEY, now.isoformat()
+    )
+
+
+def _free_subscriptions() -> list[dict[str, Any]]:
+    return _backend("users").query("subscriptions", {}, (), 100000)
+
+
+def _free_users() -> dict[str, dict[str, Any]]:
+    rows = _backend("users").query("users", {}, (), 100000)
+    return {str(row["user_id"]): row for row in rows if row.get("user_id")}
+
+
+def _free_alerts(user_id: str) -> list[dict[str, Any]]:
+    return _backend("alerts").query("alerts", {"user_id": user_id}, (), 100000)
+
+
+def _free_write_prediction(row: dict[str, Any]) -> int:
+    return _backend("predictions").write_prediction(row)
+
+
+def _free_write_alert(row: dict[str, Any]) -> int:
+    return _backend("alerts").write_alert(row)
+
 
 def _load_model() -> Any:
     """Carga el modelo MLflow pyfunc (mismo URI/tracking que server.py)."""
@@ -200,7 +255,18 @@ def check_alerts(
     if model is None:
         model = _load_model()
 
-    subscriptions = _list_all_subscriptions()
+    now = datetime.now(UTC)
+    free = _is_free_mode()
+    if free:
+        logger.info("Storage: free")
+        _free_run_start()
+        subscriptions = _free_subscriptions()
+        users = _free_users()
+        list_alerts = _free_alerts
+    else:
+        subscriptions = _list_all_subscriptions()
+        users = {}
+        list_alerts = persistence.list_alerts
     stats = {
         "subscriptions": len(subscriptions),
         "alerts_written": 0,
@@ -211,9 +277,10 @@ def check_alerts(
     }
     if not subscriptions:
         logger.info("Sin suscripciones de vuelo que revisar")
+        if free:
+            _free_mark_run(now)
         return stats
 
-    now = datetime.now(UTC)
     alerts_cache: dict[str, list[dict[str, Any]]] = {}
 
     for sub in subscriptions:
@@ -246,7 +313,7 @@ def check_alerts(
 
         if not force:
             if user_id not in alerts_cache:
-                alerts_cache[user_id] = persistence.list_alerts(user_id)
+                alerts_cache[user_id] = list_alerts(user_id)
             if _has_recent_alert(alerts_cache[user_id], flight_key, now=now):
                 logger.info(
                     "Vuelo %s: alerta reciente ya existe (skip; --force para forzar)",
@@ -256,27 +323,47 @@ def check_alerts(
                 continue
 
         email_sent = False
-        email = sub.get("email")
+        email = sub.get("email") or users.get(user_id, {}).get("email")
         if email:
             subject, body = _email_message(sub, flight_key, delay, severity)
             email_sent = send_alert_email(email, subject, body)
             if email_sent:
                 stats["emails_sent"] += 1
 
-        alert_id = persistence.insert_alert(
-            user_id=user_id,
-            flight_key=flight_key,
-            severity=severity,
-            delay_minutes_predicted=delay,
-            factor_jsonb=_factor_jsonb(sub, features, delay),
-            email_sent=email_sent,
-        )
+        alert_kwargs = {
+            "user_id": user_id,
+            "flight_key": flight_key,
+            "severity": severity,
+            "delay_minutes_predicted": delay,
+            "factor_jsonb": _factor_jsonb(sub, features, delay),
+            "email_sent": email_sent,
+        }
+        if free:
+            request_id = f"{user_id}:{flight_key}:{now.isoformat()}"
+            _free_write_prediction({
+                "request_id": request_id,
+                "user_id": user_id,
+                "flight_key": flight_key,
+                "delay_minutes_predicted": delay,
+                "created_at": now.isoformat(),
+            })
+            alert_row = {
+                "alert_id": request_id,
+                "read": False,
+                "created_at": now.isoformat(),
+                **alert_kwargs,
+            }
+            alert_id = _free_write_alert(alert_row)
+        else:
+            alert_id = persistence.insert_alert(**alert_kwargs)
         logger.info(
-            "Alerta %d insertada: %s user=%s delay=%.1f min severity=%s email_sent=%s",
+            "Alerta %s insertada: %s user=%s delay=%.1f min severity=%s email_sent=%s",
             alert_id, flight_key, user_id, delay, severity, email_sent,
         )
         stats["alerts_written"] += 1
 
+    if free:
+        _free_mark_run(now)
     return stats
 
 

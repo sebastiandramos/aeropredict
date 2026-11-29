@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import logging
 import sys
 from datetime import UTC, datetime
@@ -24,6 +25,42 @@ logger = logging.getLogger(__name__)
 
 TABLE_NAME = "metar_awc"
 DEFAULT_DAYS = 2
+_BRONZE_KEYS = ("source", "endpoint", "params")
+
+
+def _is_free_mode() -> bool:
+    from aeropredict.storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str):
+    """Resolve the owning backend only when it is actually needed."""
+    from aeropredict.storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
+def _write_free(params: dict[str, Any], response: Any) -> int:
+    """Write one collector response to ``ops`` in the configured backend."""
+    row = {
+        "source": TABLE_NAME,
+        "endpoint": METAR_URL,
+        "params": json.dumps(params, sort_keys=True, default=str),
+        "response": json.dumps(response, ensure_ascii=False, default=str),
+        "fetched_at": datetime.now(UTC).isoformat(),
+    }
+    return _backend("ops").write_raw("ops", [row], _BRONZE_KEYS)
+
+
+def _row_exists(params: dict[str, Any], delta_root: str) -> bool:
+    if not _is_free_mode():
+        return table_row_exists(delta_root, TABLE_NAME, METAR_URL, params)
+    expected = json.dumps(params, sort_keys=True, default=str)
+    rows = _backend("ops").query(
+        "ops", {"source": TABLE_NAME, "endpoint": METAR_URL}, ("params",), 100000
+    )
+    return any(row.get("params") == expected for row in rows)
 
 
 def _ingestion_key() -> str:
@@ -104,7 +141,7 @@ def collect_metar(
         )
         return {"total": total, "metar_written": 0, "skipped": 0, "errors": 0}
 
-    if not force and table_row_exists(delta_root, TABLE_NAME, METAR_URL, params):
+    if not force and _row_exists(params, delta_root):
         logger.info("METAR ya existe para %s (skip)", params["ids"])
         return {"total": total, "metar_written": 0, "skipped": 1, "errors": 0}
 
@@ -119,8 +156,11 @@ def collect_metar(
         logger.info("Sin METAR disponibles para %s (skip)", params["ids"])
         return {"total": total, "metar_written": 0, "skipped": 1, "errors": errors}
 
-    csv_text = _reports_to_csv(data["raw"])
-    write_raw_csv(TABLE_NAME, METAR_URL, params, csv_text, delta_root)
+    if _is_free_mode():
+        _write_free(params, data["raw"])
+    else:
+        csv_text = _reports_to_csv(data["raw"])
+        write_raw_csv(TABLE_NAME, METAR_URL, params, csv_text, delta_root)
     logger.info("METAR guardado en Bronze: %d informes", data["count"])
 
     return {"total": total, "metar_written": 1, "skipped": 0, "errors": errors}
