@@ -15,6 +15,8 @@ from typing import Any
 
 from aeropredict.storage_config import get_free_routes
 
+# TEXT is accepted by SQLite, DuckDB and Postgres for heterogeneous row values.
+_COLUMN_TYPE = "TEXT"
 _VALID_IDENTIFIER = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
 
 
@@ -108,7 +110,9 @@ class NeonBackend:
                     wanted.append(column)
         for column in wanted:
             if column not in columns:
-                conn.execute(f"ALTER TABLE {_quote(table)} ADD COLUMN {_quote(column)}")
+                conn.execute(
+                    f"ALTER TABLE {_quote(table)} ADD COLUMN {_quote(column)} {_COLUMN_TYPE}"
+                )
                 columns.add(column)
         if keys:
             key_cols = ", ".join(_quote(key) for key in keys)
@@ -194,8 +198,7 @@ class NeonBackend:
         ]
 
     def write_raw(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
-        self._owned_group(group)
-        raise ValueError("Neon has no raw storage")
+        return self._upsert_rows(group, rows, key_fields)
 
     def upsert_entity(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
         return self._upsert_rows(group, rows, key_fields)

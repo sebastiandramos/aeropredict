@@ -14,6 +14,8 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 _OWNED_GROUP = "derived"
+# TEXT is accepted by SQLite, DuckDB and Postgres for heterogeneous row values.
+_COLUMN_TYPE = "TEXT"
 _VALID_IDENTIFIER = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
 
 
@@ -98,7 +100,9 @@ class MotherDuckBackend:
                     wanted.append(column)
         for column in wanted:
             if column not in columns:
-                conn.execute(f"ALTER TABLE {_quote(table)} ADD COLUMN {_quote(column)}")
+                conn.execute(
+                    f"ALTER TABLE {_quote(table)} ADD COLUMN {_quote(column)} {_COLUMN_TYPE}"
+                )
                 columns.add(column)
         if keys:
             key_cols = ", ".join(_quote(key) for key in keys)

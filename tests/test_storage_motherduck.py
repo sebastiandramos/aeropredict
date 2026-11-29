@@ -33,9 +33,11 @@ class SQLiteConnection:
     def __init__(self) -> None:
         self.raw = sqlite3.connect(":memory:", check_same_thread=False)
         self.raw.row_factory = sqlite3.Row
+        self.statements: list[str] = []
         self.closed = False
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
+        self.statements.append(sql)
         if "information_schema.tables" in sql:
             sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?"
             params = (params[0],)
@@ -140,22 +142,34 @@ def test_unowned_groups_are_rejected_before_connecting(monkeypatch):
 def test_derived_writes_are_idempotent_and_query_methods_work(sqlite_backend):
     backend, conn = sqlite_backend
     rows = [
-        {"flight_date": "2026-11-29", "airport": "LEMD", "total": 2},
-        {"flight_date": "2026-11-28", "airport": "LEBL", "total": 5},
+        {"flight_date": "2026-11-29", "airport": "LEMD", "total": "2"},
+        {"flight_date": "2026-11-28", "airport": "LEBL", "total": "5"},
     ]
 
     assert backend.write_aggregate("derived", rows, ("flight_date", "airport")) == 2
-    rows[0]["total"] = 3
+    rows[0]["total"] = "3"
     assert backend.upsert_entity("derived", rows, ("flight_date", "airport")) == 2
     assert backend.count("derived", {}) == 2
     assert backend.query(
         "derived", {"flight_date": "2026-11-29"}, ("airport", "total"), 10
-    ) == [{"airport": "LEMD", "total": 3}]
-    assert backend.max("derived", "total", {}) == 5
+    ) == [{"airport": "LEMD", "total": "3"}]
+    assert backend.max("derived", "total", {}) == "5"
     assert sorted(
         (row["flight_date"], row["total"]) for row in backend.iterate("derived", {}, 1)
-    ) == [("2026-11-28", 5), ("2026-11-29", 3)]
+    ) == [("2026-11-28", "5"), ("2026-11-29", "3")]
     assert conn.closed is False
+
+
+def test_add_column_ddl_declares_a_sql_type(sqlite_backend):
+    backend, conn = sqlite_backend
+
+    backend.write_aggregate(
+        "derived", [{"flight_date": "2026-11-29", "total": "1"}], ("flight_date",)
+    )
+
+    adds = [sql for sql in conn.statements if "ADD COLUMN" in sql]
+    assert adds
+    assert all(sql.endswith(" TEXT") for sql in adds)
 
 
 def test_factory_returns_real_adapter_and_validates_before_first_use(monkeypatch):
