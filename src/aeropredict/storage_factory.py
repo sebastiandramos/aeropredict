@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator
 from typing import Protocol
 
 from aeropredict.storage_config import backend_for, get_storage_mode
+from aeropredict.storage_medallion import MedallionBackend
 
 
 class StorageBackend(Protocol):
@@ -99,13 +100,6 @@ class _BackendPlaceholder:
 
     def iterate(self, group: str, filters: dict, batch_size: int) -> Iterator[dict]:
         raise _unimplemented(self.name)
-
-
-class MedallionBackend(_BackendPlaceholder):
-    """Placeholder for the adapter that wraps the existing medallion modules."""
-
-    def __init__(self) -> None:
-        super().__init__("medallion")
 
 
 class AtlasBackend(_BackendPlaceholder):
