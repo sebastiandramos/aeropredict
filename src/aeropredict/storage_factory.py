@@ -1,0 +1,193 @@
+"""Storage backend protocol and factory.
+
+Callers obtain a backend with :func:`get_storage_backend` and never import a
+concrete adapter. ``medallion`` keeps the current pipeline behaviour; ``free``
+resolves the owner of each table group from ``FREE_ROUTES`` (see
+:mod:`aeropredict.storage_config`). Concrete adapters are wired in lazily so
+that importing this module never loads a libSQL, MotherDuck or Neon client.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from typing import Protocol
+
+from aeropredict.storage_config import backend_for, get_storage_mode
+
+
+class StorageBackend(Protocol):
+    """Common contract implemented by every storage backend."""
+
+    def write_raw(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int: ...
+
+    def upsert_entity(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int: ...
+
+    def write_aggregate(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int: ...
+
+    def write_feature_row(
+        self, group: str, rows: list[dict], key_fields: tuple[str, ...]
+    ) -> int: ...
+
+    def get_checkpoint(self, source: str, key: str) -> object | None: ...
+
+    def set_checkpoint(self, source: str, key: str, value: object) -> None: ...
+
+    def get_user_by_email(self, email: str) -> dict | None: ...
+
+    def write_prediction(self, row: dict) -> int: ...
+
+    def write_alert(self, row: dict) -> int: ...
+
+    def query(
+        self, group: str, filters: dict, columns: tuple[str, ...], limit: int
+    ) -> list[dict]: ...
+
+    def count(self, group: str, filters: dict) -> int: ...
+
+    def max(self, group: str, column: str, filters: dict) -> object | None: ...
+
+    def iterate(self, group: str, filters: dict, batch_size: int) -> Iterator[dict]: ...
+
+
+def _unimplemented(name: str) -> NotImplementedError:
+    return NotImplementedError(f"Storage backend {name!r} is not wired yet")
+
+
+class _BackendPlaceholder:
+    """No-I/O placeholder until the concrete adapters replace it (Tasks 3-6)."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def write_raw(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
+        raise _unimplemented(self.name)
+
+    def upsert_entity(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
+        raise _unimplemented(self.name)
+
+    def write_aggregate(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
+        raise _unimplemented(self.name)
+
+    def write_feature_row(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
+        raise _unimplemented(self.name)
+
+    def get_checkpoint(self, source: str, key: str) -> object | None:
+        raise _unimplemented(self.name)
+
+    def set_checkpoint(self, source: str, key: str, value: object) -> None:
+        raise _unimplemented(self.name)
+
+    def get_user_by_email(self, email: str) -> dict | None:
+        raise _unimplemented(self.name)
+
+    def write_prediction(self, row: dict) -> int:
+        raise _unimplemented(self.name)
+
+    def write_alert(self, row: dict) -> int:
+        raise _unimplemented(self.name)
+
+    def query(
+        self, group: str, filters: dict, columns: tuple[str, ...], limit: int
+    ) -> list[dict]:
+        raise _unimplemented(self.name)
+
+    def count(self, group: str, filters: dict) -> int:
+        raise _unimplemented(self.name)
+
+    def max(self, group: str, column: str, filters: dict) -> object | None:
+        raise _unimplemented(self.name)
+
+    def iterate(self, group: str, filters: dict, batch_size: int) -> Iterator[dict]:
+        raise _unimplemented(self.name)
+
+
+class MedallionBackend(_BackendPlaceholder):
+    """Placeholder for the adapter that wraps the existing medallion modules."""
+
+    def __init__(self) -> None:
+        super().__init__("medallion")
+
+
+class AtlasBackend(_BackendPlaceholder):
+    """Placeholder for the Atlas M0 adapter; constructible without writing."""
+
+    def __init__(self) -> None:
+        super().__init__("atlas")
+
+
+class TursoBackend(_BackendPlaceholder):
+    """Placeholder for the Turso/libSQL adapter."""
+
+    def __init__(self) -> None:
+        super().__init__("turso")
+
+
+class MotherDuckBackend(_BackendPlaceholder):
+    """Placeholder for the MotherDuck adapter."""
+
+    def __init__(self) -> None:
+        super().__init__("motherduck")
+
+
+class NeonBackend(_BackendPlaceholder):
+    """Placeholder for the optional Neon adapter."""
+
+    def __init__(self) -> None:
+        super().__init__("neon")
+
+
+_backends: dict[tuple[str, str], StorageBackend] = {}
+
+
+def _free_backend_builder(backend_name: str) -> Callable[[], StorageBackend]:
+    """Resolve a free backend constructor without importing its client here."""
+    builders: dict[str, Callable[[], StorageBackend]] = {
+        "atlas": AtlasBackend,
+        "turso": TursoBackend,
+        "motherduck": MotherDuckBackend,
+        "neon": NeonBackend,
+    }
+    builder = builders.get(backend_name)
+    if builder is None:
+        raise ValueError(f"Unsupported storage backend {backend_name!r}")
+    return builder
+
+
+def get_storage_backend(table_group: str) -> StorageBackend:
+    """Return the cached backend that owns ``table_group``.
+
+    In ``medallion`` mode every group is owned by ``MedallionBackend`` and no
+    free-mode route is consulted. In ``free`` mode the owner comes from
+    ``backend_for``; an unmapped or unsupported backend fails before any I/O.
+    """
+    mode = get_storage_mode()
+    if mode == "medallion":
+        backend_name = "medallion"
+        builder: Callable[[], StorageBackend] = MedallionBackend
+    else:
+        backend_name = backend_for(table_group)
+        builder = _free_backend_builder(backend_name)
+
+    key = (backend_name, table_group)
+    backend = _backends.get(key)
+    if backend is None:
+        backend = builder()
+        _backends[key] = backend
+    return backend
+
+
+def close_all() -> None:
+    """Close cached backends that expose ``close()`` and drop the cache."""
+    for backend in list(_backends.values()):
+        closer = getattr(backend, "close", None)
+        if callable(closer):
+            closer()
+    _backends.clear()
+
+
+def reset_backends() -> None:
+    """Drop cached instances so a changed mode or route map takes effect.
+
+    Use :func:`close_all` first when live connections need to be released.
+    """
+    _backends.clear()

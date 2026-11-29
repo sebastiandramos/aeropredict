@@ -1,0 +1,81 @@
+"""Tests for the storage backend factory and its instance cache."""
+
+import pytest
+
+from aeropredict import storage_factory
+from aeropredict.storage_factory import close_all, get_storage_backend, reset_backends
+
+
+class FakeBackend:
+    def __init__(self, name):
+        self.name = name
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+def test_medallion_mode_returns_medallion_backend(monkeypatch):
+    monkeypatch.setenv("DATA_BACKEND", "medallion")
+    reset_backends()
+    assert type(get_storage_backend("raw")).__name__ == "MedallionBackend"
+
+
+def test_free_mode_uses_route(monkeypatch):
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    monkeypatch.setenv("FREE_ROUTES", "raw:atlas")
+    reset_backends()
+    assert get_storage_backend("raw").name == "atlas"
+
+
+def test_unknown_backend_fails(monkeypatch):
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    monkeypatch.setenv("FREE_ROUTES", "raw:bogus")
+    reset_backends()
+    with pytest.raises(ValueError, match="backend"):
+        get_storage_backend("raw")
+
+
+def test_backend_is_cached_per_backend_and_group(monkeypatch):
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    monkeypatch.setenv("FREE_ROUTES", "raw:atlas,ops:atlas")
+    reset_backends()
+    raw = get_storage_backend("raw")
+    assert get_storage_backend("raw") is raw
+    assert get_storage_backend("ops") is not raw
+
+
+def test_close_all_closes_and_evicts_cached_backends(monkeypatch):
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    monkeypatch.setenv("FREE_ROUTES", "raw:atlas")
+    made = []
+
+    def make_fake():
+        fake = FakeBackend("atlas")
+        made.append(fake)
+        return fake
+
+    monkeypatch.setattr(storage_factory, "AtlasBackend", make_fake)
+    reset_backends()
+    first = get_storage_backend("raw")
+    assert first is made[0]
+    close_all()
+    assert first.closed is True
+    second = get_storage_backend("raw")
+    assert second is not first
+    assert second.closed is False
+
+
+def test_medallion_mode_needs_no_free_credentials(monkeypatch):
+    monkeypatch.setenv("DATA_BACKEND", "medallion")
+    for name in (
+        "ATLAS_URI",
+        "ATLAS_TIER",
+        "TURSO_DATABASE_URL",
+        "TURSO_AUTH_TOKEN",
+        "MOTHERDUCK_TOKEN",
+        "NEON_DATABASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    reset_backends()
+    assert type(get_storage_backend("any_group")).__name__ == "MedallionBackend"
