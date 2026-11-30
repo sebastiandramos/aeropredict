@@ -166,10 +166,6 @@ def test_check_alerts_routes_app_state_groups_in_free_mode(
 
     module = _load_script("check_alerts")
     monkeypatch.setattr(module, "send_alert_email", lambda *a, **k: False)
-    monkeypatch.setattr(
-        "aeropredict.app.persistence.insert_alert",
-        lambda **k: pytest.fail("medallion alert writer must not run in free mode"),
-    )
 
     stats = module.check_alerts(model=_FakeModel(45.0))
 
@@ -178,6 +174,26 @@ def test_check_alerts_routes_app_state_groups_in_free_mode(
     assert sinks["alerts"].rows["alerts"]
     assert sinks["predictions"].rows["predictions"]
     assert sinks["checkpoints"].checkpoints
+
+
+def test_free_alert_row_matches_alert_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aeropredict.api.models import AlertResponse
+
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    reset_backends()
+    calls: list[str] = []
+    sinks = _fake_factory(monkeypatch, calls)
+    _seed_free_subscription(sinks)
+
+    module = _load_script("check_alerts")
+    monkeypatch.setattr(module, "send_alert_email", lambda *a, **k: False)
+
+    module.check_alerts(model=_FakeModel(45.0))
+
+    row = sinks["alerts"].rows["alerts"][0]
+    assert isinstance(row["id"], int)
+    assert "alert_id" not in row
+    AlertResponse(**row)
 
 
 def _seed_free_subscription(sinks: dict[str, FakeSink]) -> None:

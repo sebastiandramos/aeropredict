@@ -95,10 +95,6 @@ def _free_write_prediction(row: dict[str, Any]) -> int:
     return _backend("predictions").write_prediction(row)
 
 
-def _free_write_alert(row: dict[str, Any]) -> int:
-    return _backend("alerts").write_alert(row)
-
-
 def _load_model() -> Any:
     """Carga el modelo MLflow pyfunc (mismo URI/tracking que server.py)."""
     import mlflow  # lazy: extra ``ml``
@@ -347,15 +343,7 @@ def check_alerts(
                 "delay_minutes_predicted": delay,
                 "created_at": now.isoformat(),
             })
-            alert_row = {
-                "alert_id": request_id,
-                "read": False,
-                "created_at": now.isoformat(),
-                **alert_kwargs,
-            }
-            alert_id = _free_write_alert(alert_row)
-        else:
-            alert_id = persistence.insert_alert(**alert_kwargs)
+        alert_id = persistence.insert_alert(**alert_kwargs)
         logger.info(
             "Alerta %s insertada: %s user=%s delay=%.1f min severity=%s email_sent=%s",
             alert_id, flight_key, user_id, delay, severity, email_sent,
