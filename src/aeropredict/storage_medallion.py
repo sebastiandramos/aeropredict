@@ -181,6 +181,13 @@ class MedallionBackend:
             persistence.delete_subscription(filters["user_id"], filters["flight_key"])
         )
 
+    def delete_all(self, group: str) -> int:
+        # Resolve the group first so an unowned group fails before any connection.
+        # Owned groups have no safe whole-table writer: medallion builds tables in
+        # dedicated pipeline scripts, so clearing one here would be destructive.
+        _target(group)
+        raise ValueError(f"Medallion has no whole-table delete for group {group!r}")
+
     def delete_older_than(self, cutoff: str) -> int:
         try:
             date.fromisoformat(cutoff)

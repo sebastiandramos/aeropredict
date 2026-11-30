@@ -58,6 +58,29 @@ def test_delete_rejects_unowned_group_before_connecting():
         backend.delete_entity("users", {"user_id": "u1"})
 
 
+def test_delete_all_removes_all_feature_store_rows():
+    b = make_backend()
+    b.write_feature_row(
+        "feature_store",
+        [
+            {"flight_number": "IB1", "scheduled_local": "2026-11-29T10:00:00"},
+            {"flight_number": "IB2", "scheduled_local": "2026-11-29T11:00:00"},
+        ],
+        ("flight_number", "scheduled_local"),
+    )
+    assert b.delete_all("feature_store") == 2
+    assert b.count("feature_store", {}) == 0
+
+
+def test_delete_all_rejects_unowned_group_before_connecting():
+    def fail_connect():
+        raise AssertionError("no connection for an unowned group")
+
+    backend = TursoBackend("file:test", None, connection_factory=fail_connect)
+    with pytest.raises(ValueError, match="turso"):
+        backend.delete_all("users")
+
+
 def test_delete_older_than_raw_uses_indexed_flight_date():
     b = make_backend()
     b.retention_group = "raw"

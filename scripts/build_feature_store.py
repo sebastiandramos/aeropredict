@@ -202,6 +202,10 @@ def build_features_from_source(
         logger.info("Checkpoint exists: feature_store already built. Use --force to rebuild.")
         return 0
 
+    if reset and not dry_run:
+        cleared = _backend("feature_store").delete_all("feature_store")
+        logger.info("Reset: cleared %d stale feature_store rows", cleared)
+
     source_rows = list(_backend(source_group).iterate(source_group, {}, PAGE_SIZE))
     departures = [
         row for row in source_rows

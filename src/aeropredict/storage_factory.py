@@ -33,6 +33,8 @@ class StorageBackend(Protocol):
 
     def delete_entity(self, group: str, filters: dict) -> int: ...
 
+    def delete_all(self, group: str) -> int: ...
+
     def delete_older_than(self, cutoff: str) -> int: ...
 
     def write_aggregate(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int: ...
@@ -80,6 +82,9 @@ class _BackendPlaceholder:
         raise _unimplemented(self.name)
 
     def delete_entity(self, group: str, filters: dict) -> int:
+        raise _unimplemented(self.name)
+
+    def delete_all(self, group: str) -> int:
         raise _unimplemented(self.name)
 
     def delete_older_than(self, cutoff: str) -> int:

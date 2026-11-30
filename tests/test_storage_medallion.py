@@ -104,9 +104,21 @@ def test_backend_exposes_full_protocol_surface():
         "max",
         "iterate",
         "delete_entity",
+        "delete_all",
         "delete_older_than",
     ):
         assert callable(getattr(backend, method))
+
+
+def test_delete_all_rejects_before_connecting(monkeypatch):
+    def fail_connect():
+        raise AssertionError("no connection for a whole-table delete")
+
+    monkeypatch.setattr("aeropredict.storage_medallion._get_conn", fail_connect)
+    with pytest.raises(ValueError, match="delete"):
+        MedallionBackend().delete_all("feature_store")
+    with pytest.raises(ValueError, match="Unsupported medallion storage group"):
+        MedallionBackend().delete_all("unknown")
 
 
 def test_delete_older_than_ops_prunes_aena_by_scheduled_local(monkeypatch):

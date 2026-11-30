@@ -98,6 +98,7 @@ def test_constructor_has_no_io_and_exposes_protocol(monkeypatch):
         "max",
         "iterate",
         "delete_entity",
+        "delete_all",
         "delete_older_than",
     ):
         assert callable(getattr(backend, method))
@@ -157,6 +158,7 @@ def test_unowned_groups_are_rejected_before_connecting(monkeypatch):
         lambda: backend.write_prediction({"request_id": "r1"}),
         lambda: backend.write_alert({"alert_id": "a1"}),
         lambda: backend.delete_entity("raw", {"flight_date": "2026-11-29"}),
+        lambda: backend.delete_all("raw"),
     ):
         with pytest.raises(ValueError, match="neon"):
             call()
@@ -198,6 +200,20 @@ def test_delete_entity_removes_routed_rows(sqlite_backend):
     assert backend.query("feature_store", {}, ("flight_date",), 10) == [
         {"flight_date": "2026-11-28"}
     ]
+
+
+def test_delete_all_removes_routed_feature_rows(sqlite_backend):
+    backend, _ = sqlite_backend
+    backend.write_aggregate(
+        "feature_store",
+        [
+            {"flight_number": "IB1", "scheduled_local": "2026-11-29T10:00:00"},
+            {"flight_number": "IB2", "scheduled_local": "2026-11-29T11:00:00"},
+        ],
+        ("flight_number", "scheduled_local"),
+    )
+    assert backend.delete_all("feature_store") == 2
+    assert backend.count("feature_store", {}) == 0
 
 
 def test_delete_older_than_ignores_non_retention_group(sqlite_backend):

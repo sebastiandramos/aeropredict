@@ -75,6 +75,7 @@ class RecordingBackend:
         self.rows: dict[str, list[dict[str, Any]]] = {}
         self.written_rows: list[dict[str, Any]] = []
         self.write_calls: list[tuple[str, str]] = []
+        self.delete_all_calls: list[str] = []
         self.checkpoints: dict[tuple[str, str], object] = {}
 
     def _store(self, method: str, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
@@ -94,6 +95,10 @@ class RecordingBackend:
 
     def write_feature_row(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
         return self._store("write_feature_row", group, rows, key_fields)
+
+    def delete_all(self, group: str) -> int:
+        self.delete_all_calls.append(group)
+        return 0
 
     def get_checkpoint(self, source: str, key: str) -> object | None:
         return self.checkpoints.get((source, key))
@@ -179,4 +184,5 @@ def test_feature_store_writes_only_features_not_source_rows(
     assert isinstance(feature["hora_vuelo"], int)
     assert isinstance(feature["dia_semana"], int)
     assert source.write_calls == []
+    assert target.delete_all_calls == []
     assert target.query("derived", {}, ("flight_number",), 10) == []

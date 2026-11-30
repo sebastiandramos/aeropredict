@@ -224,6 +224,19 @@ class NeonBackend:
             conn.commit()
         return count
 
+    def delete_all(self, group: str) -> int:
+        # Ownership is resolved from configuration before any connection opens.
+        table = self._owned_group(group)
+        conn = self._connect()
+        if not self._table_exists(conn, table):
+            return 0
+        row = conn.execute(f"SELECT COUNT(*) FROM {_quote(table)}").fetchone()
+        count = int(row[0]) if row is not None else 0
+        if count:
+            conn.execute(f"DELETE FROM {_quote(table)}")
+            conn.commit()
+        return count
+
     def delete_older_than(self, cutoff: str) -> int:
         if self.retention_group is None:
             return 0

@@ -217,6 +217,11 @@ class MotherDuckBackend:
             conn.commit()
         return count
 
+    def delete_all(self, group: str) -> int:
+        # MotherDuck owns derived aggregates, which are not whole-table deletable.
+        self._owned_group(group)
+        return 0
+
     def delete_older_than(self, cutoff: str) -> int:
         group = self.retention_group
         if group is None:

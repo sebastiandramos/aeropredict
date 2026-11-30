@@ -90,6 +90,38 @@ def test_protocol_exposes_delete_older_than():
     assert backend.delete_older_than.__func__ is RealTursoBackend.delete_older_than
 
 
+def test_protocol_exposes_delete_all():
+    assert callable(StorageBackend.delete_all)
+    backend = TursoBackend()
+    assert callable(backend.delete_all)
+    assert type(backend) is RealTursoBackend
+    assert backend.delete_all.__func__ is RealTursoBackend.delete_all
+    # The real adapter validates ownership before touching a connection.
+    with pytest.raises(ValueError, match="turso"):
+        backend.delete_all("users")
+
+
+def test_free_factory_delegates_delete_all(monkeypatch):
+    calls: list[str] = []
+
+    class FakeTurso:
+        retention_group: str | None = None
+
+        def delete_all(self, group: str) -> int:
+            calls.append(group)
+            return 4
+
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    monkeypatch.setenv("FREE_ROUTES", "feature_store:turso")
+    monkeypatch.setattr(storage_factory, "TursoBackend", FakeTurso)
+    reset_backends()
+
+    backend = get_storage_backend("feature_store")
+    assert backend.delete_all("feature_store") == 4
+    assert calls == ["feature_store"]
+    reset_backends()
+
+
 def test_free_factory_returns_real_turso_backend_for_routed_groups(monkeypatch):
     assert TursoBackend is RealTursoBackend
     monkeypatch.setenv("DATA_BACKEND", "free")

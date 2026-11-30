@@ -226,6 +226,24 @@ class TursoBackend:
             conn.commit()
         return count
 
+    def delete_all(self, group: str) -> int:
+        # Ownership is checked before connecting; only the feature store is
+        # whole-table deletable, so no other owned group can be wiped here.
+        table = self._assert_owned_group(group)
+        if group != "feature_store":
+            return 0
+        conn = self._connect()
+        if not self._table_exists(table):
+            return 0
+        row = conn.execute(f"SELECT COUNT(*) AS c FROM {_quote(table)}").fetchone()
+        if row is None:
+            return 0
+        count = int(row["c"] if _row_supports_mapping(row) else row[0])
+        if count:
+            conn.execute(f"DELETE FROM {_quote(table)}")
+            conn.commit()
+        return count
+
     def delete_older_than(self, cutoff: str) -> int:
         if self.retention_group is None:
             return 0

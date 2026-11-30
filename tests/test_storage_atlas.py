@@ -194,9 +194,33 @@ def test_constructor_has_no_io_and_exposes_protocol(monkeypatch):
         "max",
         "iterate",
         "delete_entity",
+        "delete_all",
         "delete_older_than",
     ):
         assert callable(getattr(backend, method))
+
+
+def test_delete_all_returns_zero_for_owned_state_group_without_connecting(
+    fake_atlas, monkeypatch
+):
+    backend = AtlasBackend()
+
+    def fail_db():
+        raise AssertionError("state collections have no whole-collection delete")
+
+    monkeypatch.setattr(backend, "_db", fail_db)
+    assert backend.delete_all("users") == 0
+
+
+def test_delete_all_rejects_unowned_group_before_connecting(fake_atlas, monkeypatch):
+    backend = AtlasBackend()
+
+    def fail_db():
+        raise AssertionError("no connection for an unowned group")
+
+    monkeypatch.setattr(backend, "_db", fail_db)
+    with pytest.raises(ValueError, match="Atlas"):
+        backend.delete_all("feature_store")
 
 
 def test_delete_older_than_has_no_date_bearing_group(fake_atlas):

@@ -134,6 +134,12 @@ class AtlasBackend:
         result = self._collection(group, writable=True).delete_many(filters)
         return int(result.deleted_count)
 
+    def delete_all(self, group: str) -> int:
+        # Atlas owns small state collections only; none has a whole-collection
+        # delete. Validate ownership before any credentials or connection exist.
+        self._collection_name(group, _WRITE_GROUPS)
+        return 0
+
     def delete_older_than(self, cutoff: str) -> int:
         # Atlas owns only small state collections; no date-bearing retention table.
         if self.retention_group in {"raw", "ops"}:

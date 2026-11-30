@@ -95,6 +95,7 @@ def test_constructor_has_no_io_and_exposes_protocol(monkeypatch):
         "max",
         "iterate",
         "delete_entity",
+        "delete_all",
         "delete_older_than",
     ):
         assert callable(getattr(backend, method))
@@ -137,9 +138,17 @@ def test_unowned_groups_are_rejected_before_connecting(monkeypatch):
         lambda: backend.write_prediction({"request_id": "r1"}),
         lambda: backend.write_alert({"alert_id": "a1"}),
         lambda: backend.delete_entity("raw", {"flight_date": "2026-11-29"}),
+        lambda: backend.delete_all("raw"),
     ):
         with pytest.raises(ValueError, match="motherduck"):
             call()
+
+
+def test_delete_all_returns_zero_for_owned_group(sqlite_backend):
+    backend, _ = sqlite_backend
+    backend.write_aggregate("derived", [{"flight_date": "2026-11-29"}], ("flight_date",))
+    assert backend.delete_all("derived") == 0
+    assert backend.count("derived", {}) == 1
 
 
 def test_derived_writes_are_idempotent_and_query_methods_work(sqlite_backend):
