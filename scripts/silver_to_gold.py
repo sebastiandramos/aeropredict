@@ -95,21 +95,39 @@ def _mark_free_gold_date(target_date: date_type) -> None:
 def _free_rows_for_date(
     ops: Any, target_date: date_type, explicit_date: bool
 ) -> list[dict[str, Any]]:
-    rows = ops.query("ops", {"flight_date": target_date.isoformat()}, (), 100000)
+    page_limit = 100000
+    rows = ops.query("ops", {"flight_date": target_date.isoformat()}, (), page_limit)
+    if not rows:
+        # Some backends store a datetime ISO string that never matches the exact
+        # YYYY-MM-DD filter. Read one bounded page and let the prefix loop below
+        # select the matching rows.
+        rows = ops.query("ops", {}, (), page_limit)
+
     selected: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
     for row in rows:
         value = row.get("flight_date")
         if value is None:
-            if explicit_date:
-                selected.append(row)
+            keep = explicit_date
+        else:
+            if isinstance(value, datetime):
+                value = value.date()
+            if isinstance(value, date_type):
+                keep = value == target_date
+            else:
+                keep = str(value)[:10] == target_date.isoformat()
+        if not keep:
             continue
-        if isinstance(value, datetime):
-            value = value.date()
-        if isinstance(value, date_type):
-            if value == target_date:
-                selected.append(row)
-        elif str(value)[:10] == target_date.isoformat():
-            selected.append(row)
+        key = (
+            row.get("icao24"),
+            row.get("first_seen"),
+            row.get("callsign"),
+            str(value),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        selected.append(row)
     return selected
 
 
