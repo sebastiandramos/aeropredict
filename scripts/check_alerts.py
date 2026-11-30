@@ -277,7 +277,7 @@ def check_alerts(
     }
     if not subscriptions:
         logger.info("Sin suscripciones de vuelo que revisar")
-        if free:
+        if free and not dry_run:
             _free_mark_run(now)
         return stats
 
@@ -362,7 +362,7 @@ def check_alerts(
         )
         stats["alerts_written"] += 1
 
-    if free:
+    if free and not dry_run:
         _free_mark_run(now)
     return stats
 

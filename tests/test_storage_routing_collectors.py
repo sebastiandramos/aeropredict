@@ -169,6 +169,72 @@ def test_check_alerts_routes_app_state_groups_in_free_mode(
     assert sinks["checkpoints"].checkpoints
 
 
+def _seed_free_subscription(sinks: dict[str, FakeSink]) -> None:
+    """Seeds one alertable subscription through the routed ``users`` backend."""
+    users_sink = sinks.setdefault("users", FakeSink())
+    users_sink.rows["subscriptions"] = [{
+        "user_id": "u1",
+        "flight_key": "IB1234-2026-11-29",
+        "flight_number": "IB1234",
+        "from_airport": "LEMD",
+        "to_airport": "LEBL",
+        "schedule_local": "2026-11-29T10:00:00",
+        "threshold_minutes": 30,
+        "email": None,
+    }]
+    users_sink.rows["users"] = [{"user_id": "u1", "email": "u1@example.com"}]
+
+
+def test_check_alerts_dry_run_does_not_mark_checkpoint_in_free_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    reset_backends()
+    calls: list[str] = []
+    sinks = _fake_factory(monkeypatch, calls)
+    _seed_free_subscription(sinks)
+
+    module = _load_script("check_alerts")
+    monkeypatch.setattr(module, "send_alert_email", lambda *a, **k: False)
+    monkeypatch.setattr(
+        module,
+        "_free_mark_run",
+        lambda *a, **k: pytest.fail("dry-run must not write the cron checkpoint"),
+    )
+    monkeypatch.setattr(
+        "aeropredict.app.persistence.insert_alert",
+        lambda **k: pytest.fail("medallion alert writer must not run in free mode"),
+    )
+
+    stats = module.check_alerts(dry_run=True, model=_FakeModel(45.0))
+
+    assert stats["alerts_written"] == 0
+    assert not sinks["checkpoints"].checkpoints
+    assert not sinks.get("alerts") or not sinks["alerts"].rows.get("alerts")
+    assert not sinks.get("predictions") or not sinks["predictions"].rows.get("predictions")
+
+
+def test_check_alerts_dry_run_without_subscriptions_does_not_mark_checkpoint_in_free_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    reset_backends()
+    calls: list[str] = []
+    sinks = _fake_factory(monkeypatch, calls)
+
+    module = _load_script("check_alerts")
+    monkeypatch.setattr(
+        module,
+        "_free_mark_run",
+        lambda *a, **k: pytest.fail("dry-run must not write the cron checkpoint"),
+    )
+
+    stats = module.check_alerts(dry_run=True, model=_FakeModel())
+
+    assert stats["subscriptions"] == 0
+    assert not sinks["checkpoints"].checkpoints
+
+
 def test_collect_metar_uses_ops_route_in_free_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATA_BACKEND", "free")
     reset_backends()
