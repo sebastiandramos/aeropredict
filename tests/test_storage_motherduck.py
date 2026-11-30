@@ -94,6 +94,7 @@ def test_constructor_has_no_io_and_exposes_protocol(monkeypatch):
         "count",
         "max",
         "iterate",
+        "delete_entity",
     ):
         assert callable(getattr(backend, method))
 
@@ -134,6 +135,7 @@ def test_unowned_groups_are_rejected_before_connecting(monkeypatch):
         lambda: backend.get_user_by_email("a@example.com"),
         lambda: backend.write_prediction({"request_id": "r1"}),
         lambda: backend.write_alert({"alert_id": "a1"}),
+        lambda: backend.delete_entity("raw", {"flight_date": "2026-11-29"}),
     ):
         with pytest.raises(ValueError, match="motherduck"):
             call()
@@ -158,6 +160,23 @@ def test_derived_writes_are_idempotent_and_query_methods_work(sqlite_backend):
         (row["flight_date"], row["total"]) for row in backend.iterate("derived", {}, 1)
     ) == [("2026-11-28", "5"), ("2026-11-29", "3")]
     assert conn.closed is False
+
+
+def test_delete_entity_removes_derived_rows(sqlite_backend):
+    backend, _ = sqlite_backend
+    backend.write_aggregate(
+        "derived",
+        [
+            {"flight_date": "2026-11-29", "total": "1"},
+            {"flight_date": "2026-11-28", "total": "2"},
+        ],
+        ("flight_date",),
+    )
+    assert backend.delete_entity("derived", {"flight_date": "2026-11-29"}) == 1
+    assert backend.count("derived", {}) == 1
+    assert backend.query("derived", {}, ("flight_date",), 10) == [
+        {"flight_date": "2026-11-28"}
+    ]
 
 
 def test_add_column_ddl_declares_a_sql_type(sqlite_backend):

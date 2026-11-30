@@ -101,6 +101,7 @@ def test_backend_exposes_full_protocol_surface():
         "count",
         "max",
         "iterate",
+        "delete_entity",
     ):
         assert callable(getattr(backend, method))
 
@@ -188,6 +189,19 @@ def test_write_prediction_delegates_to_existing_archiver(monkeypatch):
     }
     assert MedallionBackend().write_prediction(row) == 1
     assert captured == row
+
+
+def test_delete_entity_delegates_to_subscription_persistence(monkeypatch):
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        "aeropredict.app.persistence.delete_subscription",
+        lambda user_id, flight_key: calls.append((user_id, flight_key)) or True,
+    )
+    filters = {"user_id": "u1", "flight_key": "IB123"}
+    assert MedallionBackend().delete_entity("subscriptions", filters) == 1
+    assert calls == [("u1", "IB123")]
+    with pytest.raises(ValueError, match="flight_key"):
+        MedallionBackend().delete_entity("subscriptions", {"user_id": "u1"})
 
 
 def test_upsert_entity_delegates_to_silver_writer(monkeypatch):
@@ -289,3 +303,5 @@ def test_unknown_group_is_rejected_before_connecting(monkeypatch):
     monkeypatch.setattr("aeropredict.storage_medallion._get_silver_collection", fail)
     with pytest.raises(ValueError, match="bogus"):
         MedallionBackend().query("bogus", {}, (), 10)
+    with pytest.raises(ValueError, match="bogus"):
+        MedallionBackend().delete_entity("bogus", {"user_id": "u1"})

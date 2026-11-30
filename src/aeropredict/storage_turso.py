@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 _SCHEMA_TABLES = ("raw", "ops", "feature_store", "ingest_rejections")
+_OWNED_GROUPS = frozenset((*_SCHEMA_TABLES, "checkpoints"))
 _VALID_IDENTIFIER = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
 
 
@@ -190,6 +191,34 @@ class TursoBackend:
 
     def upsert_entity(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
         return self._upsert_rows(group, rows, key_fields)
+
+    @staticmethod
+    def _assert_owned_group(group: str) -> str:
+        if group not in _OWNED_GROUPS:
+            owned = ", ".join(sorted(_OWNED_GROUPS))
+            raise ValueError(
+                f"Storage backend turso does not own group {group!r}; owned groups: {owned}"
+            )
+        return _assert_identifier(group, "group")
+
+    def delete_entity(self, group: str, filters: dict) -> int:
+        table = self._assert_owned_group(group)
+        if not filters:
+            raise ValueError(f"filters must not be empty for group {group!r}")
+        where, params = self._where(filters)
+        conn = self._connect()
+        if not self._table_exists(table):
+            return 0
+        row = conn.execute(
+            f"SELECT COUNT(*) AS c FROM {_quote(table)}{where}", params
+        ).fetchone()
+        if row is None:
+            return 0
+        count = int(row["c"] if _row_supports_mapping(row) else row[0])
+        if count:
+            conn.execute(f"DELETE FROM {_quote(table)}{where}", params)
+            conn.commit()
+        return count
 
     def write_aggregate(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
         return self._upsert_rows(group, rows, key_fields)

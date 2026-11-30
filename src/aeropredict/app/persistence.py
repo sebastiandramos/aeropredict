@@ -258,8 +258,8 @@ def create_subscription(
     Returns:
         El documento de la suscripción (creado o actualizado).
     """
-    col = _get_subscriptions_collection()
     now = datetime.now(UTC)
+    keys = {"user_id": user_id, "flight_key": flight_key}
     doc = {
         "user_id": user_id,
         "flight_key": flight_key,
@@ -271,24 +271,42 @@ def create_subscription(
         "email": email,
         "updated_at": now,
     }
+
+    if _is_free_mode():
+        backend = _backend("subscriptions")
+        existing = backend.query("subscriptions", keys, (), 1)
+        doc["created_at"] = existing[0].get("created_at", now) if existing else now
+        row = {key: value for key, value in doc.items() if key != "_id"}
+        backend.upsert_entity("subscriptions", [row], ("user_id", "flight_key"))
+        return row
+
+    col = _get_subscriptions_collection()
     col.update_one(
-        {"user_id": user_id, "flight_key": flight_key},
+        keys,
         {"$set": doc, "$setOnInsert": {"created_at": now}},
         upsert=True,
     )
-    return col.find_one({"user_id": user_id, "flight_key": flight_key}) or doc
+    return col.find_one(keys) or doc
 
 
 def list_subscriptions(user_id: str) -> list[dict[str, Any]]:
     """Devuelve las suscripciones de vuelo de un usuario."""
+    if _is_free_mode():
+        return _backend("subscriptions").query(
+            "subscriptions", {"user_id": user_id}, (), 100000
+        )
     col = _get_subscriptions_collection()
     return list(col.find({"user_id": user_id}))
 
 
 def get_subscription(user_id: str, flight_key: str) -> dict[str, Any] | None:
     """Devuelve una suscripción concreta, o ``None`` si no existe."""
+    keys = {"user_id": user_id, "flight_key": flight_key}
+    if _is_free_mode():
+        rows = _backend("subscriptions").query("subscriptions", keys, (), 1)
+        return rows[0] if rows else None
     col = _get_subscriptions_collection()
-    return col.find_one({"user_id": user_id, "flight_key": flight_key})
+    return col.find_one(keys)
 
 
 def delete_subscription(user_id: str, flight_key: str) -> bool:
@@ -297,8 +315,12 @@ def delete_subscription(user_id: str, flight_key: str) -> bool:
     Returns:
         ``True`` si se eliminó, ``False`` si no existía.
     """
+    keys = {"user_id": user_id, "flight_key": flight_key}
+    if _is_free_mode():
+        deleted = _backend("subscriptions").delete_entity("subscriptions", keys)
+        return int(deleted) > 0
     col = _get_subscriptions_collection()
-    result = col.delete_one({"user_id": user_id, "flight_key": flight_key})
+    result = col.delete_one(keys)
     return result.deleted_count > 0
 
 

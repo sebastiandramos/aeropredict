@@ -1,10 +1,10 @@
 """Atlas M0 storage backend for the small state collections.
 
 Only the groups routed to Atlas in ``FREE_ROUTES`` (``users``, ``alerts``,
-``predictions`` and ``checkpoints``) are owned here. Subscriptions stay readable
-because they are part of the existing app state and share the same database, but
-they are never written through this adapter: a write to an unowned group fails
-before any connection is opened.
+``predictions``, ``checkpoints`` and ``subscriptions``) are owned here.
+Subscriptions keep their existing ``user_flight_subscriptions`` collection and
+unique ``(user_id, flight_key)`` index, and are written/deleted through this
+adapter. An operation on an unowned group fails before any connection is opened.
 
 Credentials are validated lazily, before the first operation, and the pymongo
 client is built on first use. Constructing :class:`AtlasBackend` performs no I/O.
@@ -18,8 +18,10 @@ from typing import Any
 
 import pymongo
 
-_WRITE_GROUPS = frozenset({"users", "alerts", "predictions", "checkpoints"})
-_READ_GROUPS = _WRITE_GROUPS | {"subscriptions"}
+_WRITE_GROUPS = frozenset(
+    {"users", "alerts", "predictions", "checkpoints", "subscriptions"}
+)
+_READ_GROUPS = _WRITE_GROUPS
 
 # Collection names follow the existing app state (``app.persistence``,
 # ``checkpoint_mongo``) and the free-mode design (``pipeline_checkpoints``).
@@ -122,6 +124,14 @@ class AtlasBackend:
 
     def upsert_entity(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
         return self._upsert(group, rows, key_fields)
+
+    def delete_entity(self, group: str, filters: dict) -> int:
+        # Validate ownership and filters before opening the database.
+        self._collection_name(group, _WRITE_GROUPS)
+        if not filters:
+            raise ValueError(f"filters must not be empty for Atlas group {group!r}")
+        result = self._collection(group, writable=True).delete_many(filters)
+        return int(result.deleted_count)
 
     def write_aggregate(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
         self._collection_name(group, _WRITE_GROUPS)

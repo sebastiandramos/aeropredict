@@ -15,6 +15,7 @@ class FakeResult:
     def __init__(self) -> None:
         self.modified_count = 1
         self.upserted_id = None
+        self.deleted_count = 0
 
 
 class FakeCursor:
@@ -93,6 +94,14 @@ class FakeCollection:
     def count_documents(self, filters: dict[str, Any]) -> int:
         self.calls.append((self.name, "count_documents", filters))
         return sum(1 for doc in self.docs if self._matches(doc, filters))
+
+    def delete_many(self, filters: dict[str, Any]) -> FakeResult:
+        self.calls.append((self.name, "delete_many", filters))
+        kept = [doc for doc in self.docs if not self._matches(doc, filters)]
+        result = FakeResult()
+        result.deleted_count = len(self.docs) - len(kept)
+        self.docs = kept
+        return result
 
 
 class FakeDatabase:
@@ -184,6 +193,7 @@ def test_constructor_has_no_io_and_exposes_protocol(monkeypatch):
         "count",
         "max",
         "iterate",
+        "delete_entity",
     ):
         assert callable(getattr(backend, method))
 
@@ -304,17 +314,48 @@ def test_query_count_max_and_iterate_route_to_atlas_collections(fake_atlas):
     assert ("batch_size", 5) in calls
 
 
-def test_subscriptions_are_readable_but_not_writable(fake_atlas):
-    _, db, _ = fake_atlas
-    db["user_flight_subscriptions"].docs.append(
-        {"user_id": "u1", "flight_key": "IB123", "threshold_minutes": 60}
-    )
+def test_subscriptions_are_writable_queryable_and_deletable(fake_atlas):
+    _, _, calls = fake_atlas
     backend = AtlasBackend()
+    row = {
+        "user_id": "u1",
+        "flight_key": "IB123",
+        "flight_number": "IB123",
+        "threshold_minutes": 60,
+    }
+    assert backend.upsert_entity("subscriptions", [row], ("user_id", "flight_key")) == 1
     assert backend.count("subscriptions", {"user_id": "u1"}) == 1
+    assert backend.query(
+        "subscriptions", {"user_id": "u1"}, ("flight_key",), 10
+    ) == [{"flight_key": "IB123"}]
+    assert backend.max("subscriptions", "threshold_minutes", {}) == 60
+    assert next(iter(backend.iterate("subscriptions", {}, 5)))["user_id"] == "u1"
+    assert backend.delete_entity(
+        "subscriptions", {"user_id": "u1", "flight_key": "IB123"}
+    ) == 1
+    assert backend.count("subscriptions", {}) == 0
+    with pytest.raises(ValueError, match="filters must not be empty"):
+        backend.delete_entity("subscriptions", {})
+    created = {
+        call[0]: (call[2], call[3])
+        for call in calls
+        if len(call) == 4 and call[1] == "create_index"
+    }
+    assert created["user_flight_subscriptions"] == (
+        [("user_id", 1), ("flight_key", 1)],
+        {"unique": True},
+    )
+
+
+def test_delete_rejects_unowned_group_before_connecting(fake_atlas, monkeypatch):
+    backend = AtlasBackend()
+
+    def fail_db():
+        raise AssertionError("no connection for an unowned group")
+
+    monkeypatch.setattr(backend, "_db", fail_db)
     with pytest.raises(ValueError, match="subscriptions"):
-        backend.upsert_entity(
-            "subscriptions", [{"user_id": "u1", "flight_key": "IB123"}], ("user_id", "flight_key")
-        )
+        backend.delete_entity("raw", {"flight_date": "2026-11-29"})
 
 
 def test_writes_to_unrouted_groups_are_rejected_before_connecting(fake_atlas, monkeypatch):
@@ -331,6 +372,7 @@ def test_writes_to_unrouted_groups_are_rejected_before_connecting(fake_atlas, mo
         lambda: backend.write_aggregate("derived", rows, ("flight_date",)),
         lambda: backend.write_feature_row("feature_store", rows, ("flight_date",)),
         lambda: backend.upsert_entity("raw", rows, ("flight_date",)),
+        lambda: backend.delete_entity("raw", {"flight_date": "2026-11-29"}),
     ):
         with pytest.raises(ValueError, match="Atlas"):
             call()

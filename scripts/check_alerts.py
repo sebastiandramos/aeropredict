@@ -79,7 +79,7 @@ def _free_mark_run(now: datetime) -> None:
 
 
 def _free_subscriptions() -> list[dict[str, Any]]:
-    return _backend("users").query("subscriptions", {}, (), 100000)
+    return _backend("subscriptions").query("subscriptions", {}, (), 100000)
 
 
 def _free_users() -> dict[str, dict[str, Any]]:

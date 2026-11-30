@@ -154,6 +154,18 @@ class MedallionBackend:
     def upsert_entity(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
         return _write_silver(group, rows)
 
+    def delete_entity(self, group: str, filters: dict) -> int:
+        if group != "subscriptions":
+            raise ValueError(f"Medallion has no delete writer for group {group!r}")
+        missing = [key for key in ("user_id", "flight_key") if key not in filters]
+        if missing:
+            raise ValueError(
+                f"Subscription delete needs {missing[0]!r} in filters"
+            )
+        return int(
+            persistence.delete_subscription(filters["user_id"], filters["flight_key"])
+        )
+
     def write_aggregate(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
         return _write_gold(group, rows)
 

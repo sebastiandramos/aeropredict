@@ -26,6 +26,8 @@ class StorageBackend(Protocol):
 
     def upsert_entity(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int: ...
 
+    def delete_entity(self, group: str, filters: dict) -> int: ...
+
     def write_aggregate(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int: ...
 
     def write_feature_row(
@@ -67,6 +69,9 @@ class _BackendPlaceholder:
         raise _unimplemented(self.name)
 
     def upsert_entity(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
+        raise _unimplemented(self.name)
+
+    def delete_entity(self, group: str, filters: dict) -> int:
         raise _unimplemented(self.name)
 
     def write_aggregate(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:

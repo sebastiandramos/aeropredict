@@ -1,5 +1,7 @@
 import sqlite3
 
+import pytest
+
 from aeropredict.storage_turso import TursoBackend, apply_schema
 
 
@@ -32,3 +34,25 @@ def test_invalid_row_is_written_to_ingest_rejections():
         {"source": "raw", "reason": "invalid_date", "payload": "{}"}
     ], ("source", "reason"))
     assert b.count("ingest_rejections", {"reason": "invalid_date"}) == 1
+
+
+def test_delete_entity_removes_only_matching_rows():
+    b = make_backend()
+    rows = [
+        {"flight_date": "2026-11-28", "icao24": "a"},
+        {"flight_date": "2026-11-29", "icao24": "b"},
+    ]
+    b.write_raw("raw", rows, ("flight_date", "icao24"))
+    assert b.delete_entity("raw", {"flight_date": "2026-11-29"}) == 1
+    assert b.query("raw", {}, ("icao24",), 10) == [{"icao24": "a"}]
+    with pytest.raises(ValueError, match="filters must not be empty"):
+        b.delete_entity("raw", {})
+
+
+def test_delete_rejects_unowned_group_before_connecting():
+    def fail_connect():
+        raise AssertionError("no connection for an unowned group")
+
+    backend = TursoBackend("file:test", None, connection_factory=fail_connect)
+    with pytest.raises(ValueError, match="turso"):
+        backend.delete_entity("users", {"user_id": "u1"})

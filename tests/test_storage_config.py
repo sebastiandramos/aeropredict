@@ -26,8 +26,9 @@ def test_free_routes_default_map(monkeypatch):
     assert get_free_routes() == {
         "raw": "turso", "ops": "turso", "derived": "motherduck",
         "feature_store": "turso", "users": "atlas", "alerts": "atlas",
-        "predictions": "atlas", "checkpoints": "atlas",
+        "predictions": "atlas", "checkpoints": "atlas", "subscriptions": "atlas",
     }
+    assert len(get_free_routes()) == 9
 
 def test_duplicate_owner_is_rejected():
     with pytest.raises(ValueError, match="duplicad"):
@@ -36,3 +37,8 @@ def test_duplicate_owner_is_rejected():
 def test_backend_for_group(monkeypatch):
     monkeypatch.delenv("FREE_ROUTES", raising=False)
     assert backend_for("checkpoints") == "atlas"
+
+
+def test_backend_for_subscriptions(monkeypatch):
+    monkeypatch.delenv("FREE_ROUTES", raising=False)
+    assert backend_for("subscriptions") == "atlas"

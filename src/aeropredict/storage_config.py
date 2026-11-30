@@ -22,6 +22,7 @@ _DEFAULT_FREE_ROUTES: dict[str, str] = {
     "alerts": "atlas",
     "predictions": "atlas",
     "checkpoints": "atlas",
+    "subscriptions": "atlas",
 }
 
 

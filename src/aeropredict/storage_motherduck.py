@@ -194,6 +194,21 @@ class MotherDuckBackend:
     def upsert_entity(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
         return self._upsert_rows(group, rows, key_fields)
 
+    def delete_entity(self, group: str, filters: dict) -> int:
+        table = self._owned_group(group)
+        if not filters:
+            raise ValueError(f"filters must not be empty for group {group!r}")
+        conn = self._connect()
+        if not self._table_exists(conn, table):
+            return 0
+        where, params = self._where(filters)
+        row = conn.execute(f"SELECT COUNT(*) FROM {_quote(table)}{where}", params).fetchone()
+        count = int(row[0]) if row is not None else 0
+        if count:
+            conn.execute(f"DELETE FROM {_quote(table)}{where}", params)
+            conn.commit()
+        return count
+
     def write_aggregate(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
         return self._upsert_rows(group, rows, key_fields)
 

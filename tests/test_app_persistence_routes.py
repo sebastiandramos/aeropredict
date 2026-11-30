@@ -92,6 +92,16 @@ class RecordingBackend:
             default=None,
         )
 
+    def delete_entity(self, group: str, filters: dict) -> int:
+        self.calls.append(f"delete:{group}")
+        store = self._store(group)
+        kept = [
+            row for row in store if not all(row.get(key) == value for key, value in filters.items())
+        ]
+        deleted = len(store) - len(kept)
+        store[:] = kept
+        return deleted
+
 
 class _InsertOnlyCollection:
     """Collection minimal para la rama medallion de ``create_user``."""
@@ -225,6 +235,90 @@ def test_prediction_archive_uses_factory_in_free_mode(
     assert len(sink.predictions) == 1
     assert sink.predictions[0]["request_id"] == "req-1"
     assert sink.predictions[0]["predicted_delay_minutes"] == 12.5
+
+
+def test_subscription_crud_routes_through_factory_in_free_mode(
+    monkeypatch: pytest.MonkeyPatch, sink: RecordingBackend
+) -> None:
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    reset_backends()
+    monkeypatch.setattr(
+        persistence,
+        "_get_subscriptions_collection",
+        _reject("medallion subscriptions path in free mode"),
+    )
+
+    created = persistence.create_subscription(
+        user_id="u1",
+        flight_key="IB123",
+        flight_number="IB123",
+        from_airport="LEMD",
+        to_airport="LEBL",
+        schedule_local="2026-11-29T10:00:00",
+        threshold_minutes=30,
+        email="ana@example.com",
+    )
+    assert created["user_id"] == "u1"
+    assert persistence.get_subscription("u1", "IB123")["flight_number"] == "IB123"
+    assert persistence.list_subscriptions("u1") == [created]
+    assert persistence.get_subscription("u2", "IB123") is None
+
+    original_created_at = created["created_at"]
+    updated = persistence.create_subscription(
+        user_id="u1",
+        flight_key="IB123",
+        flight_number="IB123",
+        from_airport="LEMD",
+        to_airport="LEBL",
+        schedule_local="2026-11-29T10:00:00",
+        threshold_minutes=15,
+        email="ana@example.com",
+    )
+    assert updated["created_at"] == original_created_at
+    assert updated["threshold_minutes"] == 15
+    assert len(sink.subscriptions) == 1
+
+    assert persistence.delete_subscription("u1", "IB123") is True
+    assert persistence.delete_subscription("u1", "IB123") is False
+    assert "factory:subscriptions" in sink.calls
+    assert "delete:subscriptions" in sink.calls
+
+
+def test_subscription_http_routes_through_factory_in_free_mode(
+    monkeypatch: pytest.MonkeyPatch, sink: RecordingBackend, client: TestClient
+) -> None:
+    from aeropredict.auth import create_token
+
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    monkeypatch.setenv("JWT_SECRET", "test-secret-for-aeropredict-tests")
+    reset_backends()
+    monkeypatch.setattr(
+        persistence,
+        "_get_subscriptions_collection",
+        _reject("medallion subscriptions path in free mode"),
+    )
+    headers = {"Authorization": f"Bearer {create_token('web-user')}"}
+    body = {
+        "flight_key": "IB1234-2026-09-01",
+        "flight_number": "IB1234",
+        "from_airport": "LEMD",
+        "to_airport": "LEBL",
+        "schedule_local": "2026-09-01T10:00:00",
+        "threshold_minutes": 60,
+    }
+
+    created = client.post("/alerts/subscriptions", json=body, headers=headers)
+    assert created.status_code == 201
+    assert created.json()["user_id"] == "web-user"
+    assert sink.subscriptions[0]["flight_key"] == body["flight_key"]
+
+    listed = client.get("/alerts/subscriptions", headers=headers)
+    assert listed.status_code == 200
+    assert [row["flight_key"] for row in listed.json()] == [body["flight_key"]]
+
+    deleted = client.delete(f"/alerts/subscriptions/{body['flight_key']}", headers=headers)
+    assert deleted.status_code == 204
+    assert sink.subscriptions == []
 
 
 def test_free_mode_lifespan_does_not_call_mlflow(monkeypatch: pytest.MonkeyPatch) -> None:

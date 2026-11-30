@@ -3,7 +3,13 @@
 import pytest
 
 from aeropredict import storage_factory
-from aeropredict.storage_factory import close_all, get_storage_backend, reset_backends
+from aeropredict.storage_factory import (
+    StorageBackend,
+    TursoBackend,
+    close_all,
+    get_storage_backend,
+    reset_backends,
+)
 
 
 class FakeBackend:
@@ -64,6 +70,33 @@ def test_close_all_closes_and_evicts_cached_backends(monkeypatch):
     second = get_storage_backend("raw")
     assert second is not first
     assert second.closed is False
+
+
+def test_protocol_exposes_delete_entity():
+    assert callable(StorageBackend.delete_entity)
+    backend = TursoBackend()
+    assert callable(backend.delete_entity)
+    with pytest.raises(NotImplementedError, match="not wired"):
+        backend.delete_entity("raw", {"flight_date": "2026-11-29"})
+
+
+def test_free_factory_delegates_delete_entity(monkeypatch):
+    calls: list[tuple] = []
+
+    class FakeAtlas:
+        def delete_entity(self, group: str, filters: dict) -> int:
+            calls.append((group, filters))
+            return 2
+
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    monkeypatch.setenv("FREE_ROUTES", "subscriptions:atlas")
+    monkeypatch.setattr(storage_factory, "AtlasBackend", FakeAtlas)
+    reset_backends()
+
+    backend = get_storage_backend("subscriptions")
+    assert backend.delete_entity("subscriptions", {"user_id": "u1"}) == 2
+    assert calls == [("subscriptions", {"user_id": "u1"})]
+    reset_backends()
 
 
 def test_medallion_mode_needs_no_free_credentials(monkeypatch):
