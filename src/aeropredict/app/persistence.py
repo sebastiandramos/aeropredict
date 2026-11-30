@@ -35,6 +35,32 @@ from ..opensky.config import get_mongo_uri, get_postgres_uri
 
 logger = logging.getLogger(__name__)
 
+
+def _is_free_mode() -> bool:
+    """Devuelve ``True`` cuando el estado de la app usa la factory federada."""
+    from ..storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str) -> Any:
+    """Resuelve el propietario de ``group`` en cada llamada (import perezoso)."""
+    from ..storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
+def _new_user_doc(email: str, password_hash: str, auth_method: str) -> dict[str, Any]:
+    """Construye el documento de usuario compartido por ambas modalidades."""
+    return {
+        "user_id": uuid4().hex,
+        "email": email,
+        "password_hash": password_hash,
+        "auth_method": auth_method,
+        "created_at": datetime.now(UTC),
+    }
+
+
 # Conexión perezosa a MongoDB (se conecta en el primer uso)
 _client: pymongo.MongoClient[Any] | None = None
 _users_indexes_ensure = False
@@ -137,16 +163,17 @@ def create_user(
     Returns:
         El documento del usuario creado, o ``None`` si el email ya existe.
     """
+    if _is_free_mode():
+        backend = _backend("users")
+        if backend.get_user_by_email(email) is not None:
+            logger.warning("Email ya registrado: %s", email)
+            return None
+        doc = _new_user_doc(email, password_hash, auth_method)
+        backend.upsert_entity("users", [doc], ("email",))
+        return doc
+
     col = _get_users_collection()
-    user_id = uuid4().hex
-    now = datetime.now(UTC)
-    doc = {
-        "user_id": user_id,
-        "email": email,
-        "password_hash": password_hash,
-        "auth_method": auth_method,
-        "created_at": now,
-    }
+    doc = _new_user_doc(email, password_hash, auth_method)
     try:
         col.insert_one(doc)
     except pymongo.errors.DuplicateKeyError:
@@ -157,12 +184,17 @@ def create_user(
 
 def get_user_by_email(email: str) -> dict[str, Any] | None:
     """Devuelve el usuario con el email dado, o ``None`` si no existe."""
+    if _is_free_mode():
+        return _backend("users").get_user_by_email(email)
     col = _get_users_collection()
     return col.find_one({"email": email})
 
 
 def get_user_by_id(user_id: str) -> dict[str, Any] | None:
     """Devuelve el usuario con el ``user_id`` dado, o ``None`` si no existe."""
+    if _is_free_mode():
+        rows = _backend("users").query("users", {"user_id": user_id}, (), 1)
+        return rows[0] if rows else None
     col = _get_users_collection()
     return col.find_one({"user_id": user_id})
 
@@ -177,6 +209,14 @@ def update_user(user_id: str, **fields: Any) -> dict[str, Any] | None:
     Returns:
         El documento actualizado, o ``None`` si el usuario no existe.
     """
+    if _is_free_mode():
+        current = get_user_by_id(user_id)
+        if current is None or not fields:
+            return current
+        updated = {key: value for key, value in {**current, **fields}.items() if key != "_id"}
+        _backend("users").upsert_entity("users", [updated], ("user_id",))
+        return updated
+
     col = _get_users_collection()
     if not fields:
         return get_user_by_id(user_id)
@@ -309,6 +349,23 @@ def insert_alert(
     Returns:
         El id (SERIAL) de la alerta insertada.
     """
+    if _is_free_mode():
+        backend = _backend("alerts")
+        alert_id = int(backend.max("alerts", "id", {}) or 0) + 1
+        doc = {
+            "id": alert_id,
+            "user_id": user_id,
+            "flight_key": flight_key,
+            "severity": severity,
+            "delay_minutes_predicted": delay_minutes_predicted,
+            "factor_jsonb": factor_jsonb,
+            "email_sent": email_sent,
+            "read": False,
+            "created_at": datetime.now(UTC),
+        }
+        backend.upsert_entity("alerts", [doc], ("id",))
+        return alert_id
+
     conn = _get_conn()
     with conn.cursor() as cur:
         cur.execute(
@@ -345,6 +402,13 @@ def list_alerts(user_id: str, read: bool | None = None) -> list[dict[str, Any]]:
     Returns:
         Lista de dicts con las columnas de ``gold.alerts``.
     """
+    if _is_free_mode():
+        filters = {"user_id": user_id}
+        if read is not None:
+            filters["read"] = read
+        rows = _backend("alerts").query("alerts", filters, (), 100000)
+        return sorted(rows, key=lambda row: str(row.get("created_at", "")), reverse=True)
+
     conn = _get_conn()
     query = "SELECT * FROM gold.alerts WHERE user_id = %s"
     params: list[Any] = [user_id]
@@ -369,6 +433,16 @@ def mark_alert_read(alert_id: int, user_id: str) -> dict[str, Any] | None:
         El dict de la alerta actualizada, o ``None`` si no existe
         o pertenece a otro usuario.
     """
+    if _is_free_mode():
+        rows = _backend("alerts").query(
+            "alerts", {"id": alert_id, "user_id": user_id}, (), 1
+        )
+        if not rows:
+            return None
+        updated = {key: value for key, value in {**rows[0], "read": True}.items() if key != "_id"}
+        _backend("alerts").upsert_entity("alerts", [updated], ("id",))
+        return updated
+
     conn = _get_conn()
     with conn.cursor() as cur:
         cur.execute(

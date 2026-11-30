@@ -59,6 +59,20 @@ POSTGRES_URI = os.environ.get(
 )
 
 
+def _is_free_mode() -> bool:
+    """Return True when API state is routed through the free storage factory."""
+    from aeropredict.storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str):
+    """Resolve the owner of ``group`` lazily so factory patches take effect."""
+    from aeropredict.storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
 def _log_prediction_to_db(
     *,
     request_id: str,
@@ -73,6 +87,18 @@ def _log_prediction_to_db(
     never blocks the API response.  Errors are logged but never propagated.
     """
     try:
+        if _is_free_mode():
+            row = {
+                "request_id": request_id,
+                "model_version": model_version,
+                "flight_features": flight_features,
+                "predicted_delay_minutes": predicted_delay_minutes,
+                "predicted_eta": predicted_eta,
+            }
+            _backend("predictions").write_prediction(row)
+            LOGGER.info("Prediction %s archived to routed backend", request_id)
+            return
+
         import psycopg2  # lazy import to avoid hard dep at module level
 
         conn = psycopg2.connect(POSTGRES_URI)
@@ -185,7 +211,9 @@ def _build_two_stage_response(
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan manager: load the two-stage artifact (preferred) or MLflow model."""
-    mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
+    free_mode = _is_free_mode()
+    if not free_mode:
+        mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
     app.state.model = None
     app.state.model_version = None
     app.state.two_stage_model = None
@@ -204,7 +232,7 @@ async def lifespan(app: FastAPI):
             time.time() - start_ts,
         )
 
-    if two_stage is None and MODEL_SOURCE in {"auto", "mlflow"}:
+    if two_stage is None and not free_mode and MODEL_SOURCE in {"auto", "mlflow"}:
         try:
             LOGGER.info("Loading MLflow model from %s", MLFLOW_MODEL_URI)
             model = mlflow.pyfunc.load_model(MLFLOW_MODEL_URI)
@@ -230,6 +258,8 @@ async def lifespan(app: FastAPI):
             app.state.model = None
             app.state.model_version = None
             app.state.model_source = None
+    elif two_stage is None and free_mode:
+        LOGGER.warning("Free mode requires the local model artifact; MLflow is not used")
     try:
         yield
     finally:
