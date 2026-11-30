@@ -381,14 +381,40 @@ def _sync_entity_incremental(
     return total
 
 
+def _aena_gold_watermark() -> str | None:
+    """Devuelve el último ``snapshot_at_utc`` sincronizado a Gold, si lo hay."""
+    with get_gold_conn().cursor() as cursor:
+        cursor.execute("SELECT MAX(snapshot_at_utc) FROM gold.aena_infovuelos")
+        row = cursor.fetchone()
+    if not row or row[0] is None:
+        return None
+    value = row[0]
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)
+        return value.isoformat(timespec="seconds")
+    return str(value)
+
+
 def _prune_aena_history(mdb: Any, retention_days: int = AENA_RETENTION_DAYS) -> int:
     """Conserva en Mongo solo snapshots AENA recientes, ya sincronizados a Gold."""
     cutoff = (datetime.now(UTC) - timedelta(days=retention_days)).isoformat(timespec="seconds")
-    result = mdb["aena_infovuelos"].delete_many({"snapshot_at_utc": {"$lt": cutoff}})
+    watermark = _aena_gold_watermark()
+    if watermark is None:
+        logger.info("  AENA Atlas: sin snapshots sincronizados a Gold; historial conservado")
+        return 0
+    query = {
+        "$and": [
+            {"snapshot_at_utc": {"$lt": cutoff}},
+            {"snapshot_at_utc": {"$lte": watermark}},
+        ]
+    }
+    result = mdb["aena_infovuelos"].delete_many(query)
     logger.info(
-        "  AENA Atlas: %d snapshots anteriores a %s retirados",
+        "  AENA Atlas: %d snapshots anteriores a %s y no posteriores a %s retirados",
         result.deleted_count,
         cutoff,
+        watermark,
     )
     return result.deleted_count
 
