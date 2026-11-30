@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from aeropredict import storage_factory
@@ -102,8 +104,65 @@ def test_backend_exposes_full_protocol_surface():
         "max",
         "iterate",
         "delete_entity",
+        "delete_older_than",
     ):
         assert callable(getattr(backend, method))
+
+
+def test_delete_older_than_ops_prunes_aena_by_scheduled_local(monkeypatch):
+    calls: list[tuple] = []
+
+    class FakeCollection:
+        def create_index(self, field):
+            calls.append(("index", field))
+
+        def delete_many(self, filters):
+            calls.append(("delete", filters))
+            return SimpleNamespace(deleted_count=2)
+
+    monkeypatch.setattr(
+        "aeropredict.storage_medallion.storage_silver._get_aena_collection",
+        lambda: FakeCollection(),
+    )
+    backend = MedallionBackend()
+    backend.retention_group = "ops"
+
+    assert backend.delete_older_than("2026-11-22") == 2
+    assert calls == [
+        ("index", "scheduled_local"),
+        ("delete", {"scheduled_local": {"$lt": "2026-11-22"}}),
+    ]
+
+
+def test_delete_older_than_raw_prunes_delta_by_ingestion_date(monkeypatch):
+    predicates: list[str] = []
+
+    class FakeDeltaTable:
+        def delete(self, predicate):
+            predicates.append(predicate)
+            return {"num_deleted_rows": 3}
+
+    monkeypatch.setattr(
+        "aeropredict.storage_medallion._delta_table", lambda root: FakeDeltaTable()
+    )
+    backend = MedallionBackend()
+    backend.retention_group = "raw"
+
+    assert backend.delete_older_than("2026-10-30") == 3
+    assert predicates == ["ingestion_date < '2026-10-30'"]
+
+
+def test_delete_older_than_rejects_bad_cutoff_before_any_delete(monkeypatch):
+    def fail_delete(*args, **kwargs):
+        raise AssertionError("no delete with an invalid cutoff")
+
+    monkeypatch.setattr(
+        "aeropredict.storage_medallion.storage_silver._get_aena_collection", fail_delete
+    )
+    backend = MedallionBackend()
+    backend.retention_group = "ops"
+    with pytest.raises(ValueError, match="cutoff"):
+        backend.delete_older_than("not-a-date")
 
 
 def test_medallion_delegates_checkpoint(monkeypatch):

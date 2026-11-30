@@ -13,7 +13,14 @@ import os
 from collections.abc import Callable, Iterator
 from typing import Any
 
+from aeropredict.storage_config import backend_for
+
 _OWNED_GROUP = "derived"
+# Retention is native to the owning backend; only these date-bearing tables count.
+_RETENTION_TABLES = {
+    "raw": ("raw", ("flight_date", "ingestion_date")),
+    "ops": ("ops", ("scheduled_local",)),
+}
 # TEXT is accepted by SQLite, DuckDB and Postgres for heterogeneous row values.
 _COLUMN_TYPE = "TEXT"
 _VALID_IDENTIFIER = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
@@ -58,6 +65,7 @@ class MotherDuckBackend:
         self._token = token
         self._connection_factory = connection_factory
         self._connection: Any | None = None
+        self.retention_group: str | None = None
         if validate_credentials:
             require_motherduck_token(token)
 
@@ -206,6 +214,38 @@ class MotherDuckBackend:
         count = int(row[0]) if row is not None else 0
         if count:
             conn.execute(f"DELETE FROM {_quote(table)}{where}", params)
+            conn.commit()
+        return count
+
+    def delete_older_than(self, cutoff: str) -> int:
+        group = self.retention_group
+        if group is None:
+            return 0
+        if backend_for(group) != self.name:
+            raise ValueError(f"Storage backend motherduck does not own group {group!r}")
+        target = _RETENTION_TABLES.get(group)
+        if target is None:
+            return 0
+        table, date_columns = target
+        table = _assert_identifier(table, "group")
+        conn = self._connect()
+        if not self._table_exists(conn, table):
+            return 0
+        present = self._table_columns(conn, table)
+        column = next((name for name in date_columns if name in present), None)
+        if column is None:
+            return 0
+        index = _quote(f"ix_{table}_{column}")
+        conn.execute(
+            f"CREATE INDEX IF NOT EXISTS {index} ON {_quote(table)} ({_quote(column)})"
+        )
+        where = f" WHERE {_quote(column)} < {self._placeholder}"
+        row = conn.execute(
+            f"SELECT COUNT(*) FROM {_quote(table)}{where}", (cutoff,)
+        ).fetchone()
+        count = int(row[0]) if row is not None else 0
+        if count:
+            conn.execute(f"DELETE FROM {_quote(table)}{where}", (cutoff,))
             conn.commit()
         return count
 

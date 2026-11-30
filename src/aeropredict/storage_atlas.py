@@ -70,6 +70,7 @@ class AtlasBackend:
         """No connection, credential lookup or index creation happens here."""
         self._client: pymongo.MongoClient[Any] | None = None
         self._indexes_ensured = False
+        self.retention_group: str | None = None
 
     def _db(self) -> pymongo.database.Database[Any]:
         if self._client is None:
@@ -132,6 +133,12 @@ class AtlasBackend:
             raise ValueError(f"filters must not be empty for Atlas group {group!r}")
         result = self._collection(group, writable=True).delete_many(filters)
         return int(result.deleted_count)
+
+    def delete_older_than(self, cutoff: str) -> int:
+        # Atlas owns only small state collections; no date-bearing retention table.
+        if self.retention_group in {"raw", "ops"}:
+            self._collection_name(self.retention_group, _WRITE_GROUPS)
+        return 0
 
     def write_aggregate(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
         self._collection_name(group, _WRITE_GROUPS)

@@ -56,3 +56,51 @@ def test_delete_rejects_unowned_group_before_connecting():
     backend = TursoBackend("file:test", None, connection_factory=fail_connect)
     with pytest.raises(ValueError, match="turso"):
         backend.delete_entity("users", {"user_id": "u1"})
+
+
+def test_delete_older_than_raw_uses_indexed_flight_date():
+    b = make_backend()
+    b.retention_group = "raw"
+    b.write_raw(
+        "raw",
+        [
+            {"flight_date": "2026-10-29", "icao24": "old"},
+            {"flight_date": "2026-10-30", "icao24": "cutoff"},
+            {"flight_date": "2026-11-29", "icao24": "new"},
+        ],
+        ("flight_date", "icao24"),
+    )
+
+    assert b.delete_older_than("2026-10-30") == 1
+    assert b.query("raw", {}, ("icao24",), 10) == [
+        {"icao24": "cutoff"},
+        {"icao24": "new"},
+    ]
+    indexes = b._connect().execute("PRAGMA index_list('raw')").fetchall()
+    assert any(row["name"] == "ix_raw_flight_date" for row in indexes)
+
+
+def test_delete_older_than_ops_uses_scheduled_local():
+    b = make_backend()
+    b.retention_group = "ops"
+    b.upsert_entity(
+        "ops",
+        [
+            {"scheduled_local": "2026-11-21", "flight_number": "old"},
+            {"scheduled_local": "2026-11-22", "flight_number": "cutoff"},
+        ],
+        ("scheduled_local", "flight_number"),
+    )
+
+    assert b.delete_older_than("2026-11-22") == 1
+    assert b.query("ops", {}, ("flight_number",), 10) == [{"flight_number": "cutoff"}]
+
+
+def test_delete_older_than_rejects_unowned_group_before_connecting():
+    def fail_connect():
+        raise AssertionError("no connection for an unowned group")
+
+    backend = TursoBackend("file:test", None, connection_factory=fail_connect)
+    backend.retention_group = "users"
+    with pytest.raises(ValueError, match="turso"):
+        backend.delete_older_than("2026-10-30")

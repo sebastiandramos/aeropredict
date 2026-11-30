@@ -80,6 +80,36 @@ def test_protocol_exposes_delete_entity():
         backend.delete_entity("raw", {"flight_date": "2026-11-29"})
 
 
+def test_protocol_exposes_delete_older_than():
+    assert callable(StorageBackend.delete_older_than)
+    backend = TursoBackend()
+    assert callable(backend.delete_older_than)
+    with pytest.raises(NotImplementedError, match="not wired"):
+        backend.delete_older_than("2026-10-30")
+
+
+def test_free_factory_binds_group_for_retention(monkeypatch):
+    calls: list[tuple[str, str]] = []
+
+    class FakeAtlas:
+        retention_group: str | None = None
+
+        def delete_older_than(self, cutoff: str) -> int:
+            calls.append((self.retention_group or "", cutoff))
+            return 3
+
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    monkeypatch.setenv("FREE_ROUTES", "ops:atlas")
+    monkeypatch.setattr(storage_factory, "AtlasBackend", FakeAtlas)
+    reset_backends()
+
+    backend = get_storage_backend("ops")
+    assert backend.retention_group == "ops"
+    assert backend.delete_older_than("2026-11-22") == 3
+    assert calls == [("ops", "2026-11-22")]
+    reset_backends()
+
+
 def test_free_factory_delegates_delete_entity(monkeypatch):
     calls: list[tuple] = []
 

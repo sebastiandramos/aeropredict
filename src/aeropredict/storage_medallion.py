@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Iterator
+from datetime import date
 from typing import Any
 
 from aeropredict.app import persistence
@@ -85,6 +86,19 @@ _GOLD_WRITERS = {
 }
 
 
+def _delta_table(delta_root: str) -> Any:
+    """Open the legacy Bronze Delta table with its configured storage options."""
+    from deltalake import DeltaTable
+
+    from aeropredict.opensky.config import get_storage_options
+    from aeropredict.opensky.storage import _build_table_uri
+
+    return DeltaTable(
+        _build_table_uri(delta_root, "bronze", "opensky"),
+        storage_options=get_storage_options(),
+    )
+
+
 def _quoted(identifier: str) -> str:
     """Return a safely quoted SQL identifier."""
     if not _IDENTIFIER.fullmatch(identifier):
@@ -142,6 +156,7 @@ class MedallionBackend:
 
     def __init__(self) -> None:
         """No I/O and no credential lookup happens here."""
+        self.retention_group: str | None = None
 
     def write_raw(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
         if group in {"raw", "bronze"}:
@@ -165,6 +180,22 @@ class MedallionBackend:
         return int(
             persistence.delete_subscription(filters["user_id"], filters["flight_key"])
         )
+
+    def delete_older_than(self, cutoff: str) -> int:
+        try:
+            date.fromisoformat(cutoff)
+        except ValueError as exc:
+            raise ValueError(f"Invalid retention cutoff {cutoff!r}") from exc
+        if self.retention_group == "ops":
+            collection = storage_silver._get_aena_collection()
+            collection.create_index("scheduled_local")
+            result = collection.delete_many({"scheduled_local": {"$lt": cutoff}})
+            return int(result.deleted_count)
+        if self.retention_group == "raw":
+            delta_root = os.environ.get("OPENSKY_DELTA_ROOT", "data/raw")
+            result = _delta_table(delta_root).delete(f"ingestion_date < '{cutoff}'")
+            return int(result["num_deleted_rows"])
+        return 0
 
     def write_aggregate(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
         return _write_gold(group, rows)

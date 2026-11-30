@@ -17,6 +17,11 @@ from typing import Any
 
 _SCHEMA_TABLES = ("raw", "ops", "feature_store", "ingest_rejections")
 _OWNED_GROUPS = frozenset((*_SCHEMA_TABLES, "checkpoints"))
+# Native retention targets: table and its indexed date column(s), in priority order.
+_RETENTION_TABLES = {
+    "raw": ("raw", ("flight_date", "ingestion_date")),
+    "ops": ("ops", ("scheduled_local",)),
+}
 _VALID_IDENTIFIER = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
 
 
@@ -81,6 +86,7 @@ class TursoBackend:
         )
         self._connection_factory = connection_factory
         self._connection: Any | None = None
+        self.retention_group: str | None = None
 
     def _connect(self) -> Any:
         if self._connection is not None:
@@ -217,6 +223,37 @@ class TursoBackend:
         count = int(row["c"] if _row_supports_mapping(row) else row[0])
         if count:
             conn.execute(f"DELETE FROM {_quote(table)}{where}", params)
+            conn.commit()
+        return count
+
+    def delete_older_than(self, cutoff: str) -> int:
+        if self.retention_group is None:
+            return 0
+        self._assert_owned_group(self.retention_group)
+        target = _RETENTION_TABLES.get(self.retention_group)
+        if target is None:
+            return 0
+        table, date_columns = target
+        conn = self._connect()
+        if not self._table_exists(table):
+            return 0
+        present = self._table_columns(table)
+        column = next((name for name in date_columns if name in present), None)
+        if column is None:
+            return 0
+        index = _quote(f"ix_{table}_{column}")
+        conn.execute(
+            f"CREATE INDEX IF NOT EXISTS {index} ON {_quote(table)} ({_quote(column)})"
+        )
+        where = f" WHERE {_quote(column)} < ?"
+        row = conn.execute(
+            f"SELECT COUNT(*) AS c FROM {_quote(table)}{where}", (cutoff,)
+        ).fetchone()
+        if row is None:
+            return 0
+        count = int(row["c"] if _row_supports_mapping(row) else row[0])
+        if count:
+            conn.execute(f"DELETE FROM {_quote(table)}{where}", (cutoff,))
             conn.commit()
         return count
 

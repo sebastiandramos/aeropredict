@@ -95,6 +95,7 @@ def test_constructor_has_no_io_and_exposes_protocol(monkeypatch):
         "max",
         "iterate",
         "delete_entity",
+        "delete_older_than",
     ):
         assert callable(getattr(backend, method))
 
@@ -189,6 +190,44 @@ def test_add_column_ddl_declares_a_sql_type(sqlite_backend):
     adds = [sql for sql in conn.statements if "ADD COLUMN" in sql]
     assert adds
     assert all(sql.endswith(" TEXT") for sql in adds)
+
+
+def test_delete_older_than_ignores_non_retention_group(sqlite_backend):
+    backend, _ = sqlite_backend
+    backend.retention_group = "derived"
+    assert backend.delete_older_than("2026-10-30") == 0
+
+
+def test_delete_older_than_ops_removes_old_aena_rows(sqlite_backend, monkeypatch):
+    monkeypatch.setenv("FREE_ROUTES", "ops:motherduck")
+    backend, conn = sqlite_backend
+    backend.retention_group = "ops"
+    conn.raw.execute(
+        "CREATE TABLE ops (_rowid INTEGER PRIMARY KEY AUTOINCREMENT, scheduled_local TEXT)"
+    )
+    conn.raw.executemany(
+        "INSERT INTO ops (scheduled_local) VALUES (?)",
+        [("2026-11-21",), ("2026-11-22",)],
+    )
+    conn.raw.commit()
+
+    assert backend.delete_older_than("2026-11-22") == 1
+    rows = conn.raw.execute("SELECT scheduled_local FROM ops ORDER BY scheduled_local").fetchall()
+    assert [row[0] for row in rows] == ["2026-11-22"]
+    assert any("ix_ops_scheduled_local" in sql for sql in conn.statements)
+
+
+def test_delete_older_than_rejects_unowned_group_before_connecting(sqlite_backend, monkeypatch):
+    monkeypatch.setenv("FREE_ROUTES", "raw:turso,derived:motherduck")
+    backend, _ = sqlite_backend
+    backend.retention_group = "raw"
+
+    def fail_connect():
+        raise AssertionError("no connection for an unowned group")
+
+    monkeypatch.setattr(backend, "_connect", fail_connect)
+    with pytest.raises(ValueError, match="motherduck"):
+        backend.delete_older_than("2026-10-30")
 
 
 def test_factory_returns_real_adapter_and_validates_before_first_use(monkeypatch):

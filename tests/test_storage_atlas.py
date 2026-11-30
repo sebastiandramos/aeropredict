@@ -194,8 +194,27 @@ def test_constructor_has_no_io_and_exposes_protocol(monkeypatch):
         "max",
         "iterate",
         "delete_entity",
+        "delete_older_than",
     ):
         assert callable(getattr(backend, method))
+
+
+def test_delete_older_than_has_no_date_bearing_group(fake_atlas):
+    backend = AtlasBackend()
+    backend.retention_group = "subscriptions"
+    assert backend.delete_older_than("2026-10-30") == 0
+
+
+def test_delete_older_than_rejects_retention_group_before_connecting(fake_atlas, monkeypatch):
+    backend = AtlasBackend()
+    backend.retention_group = "raw"
+
+    def fail_db():
+        raise AssertionError("no connection for an unowned group")
+
+    monkeypatch.setattr(backend, "_db", fail_db)
+    with pytest.raises(ValueError, match="Atlas"):
+        backend.delete_older_than("2026-10-30")
 
 
 def test_tier_is_checked_before_first_connection(fake_atlas, monkeypatch):

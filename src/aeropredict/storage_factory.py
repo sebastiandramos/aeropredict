@@ -20,13 +20,21 @@ from aeropredict.storage_medallion import MedallionBackend
 
 
 class StorageBackend(Protocol):
-    """Common contract implemented by every storage backend."""
+    """Common contract implemented by every storage backend.
+
+    ``retention_group`` is bound by the factory to the group used to resolve the
+    instance, so a backend prunes only the date-bearing tables it owns.
+    """
+
+    retention_group: str | None
 
     def write_raw(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int: ...
 
     def upsert_entity(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int: ...
 
     def delete_entity(self, group: str, filters: dict) -> int: ...
+
+    def delete_older_than(self, cutoff: str) -> int: ...
 
     def write_aggregate(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int: ...
 
@@ -64,6 +72,7 @@ class _BackendPlaceholder:
 
     def __init__(self, name: str) -> None:
         self.name = name
+        self.retention_group: str | None = None
 
     def write_raw(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
         raise _unimplemented(self.name)
@@ -72,6 +81,9 @@ class _BackendPlaceholder:
         raise _unimplemented(self.name)
 
     def delete_entity(self, group: str, filters: dict) -> int:
+        raise _unimplemented(self.name)
+
+    def delete_older_than(self, cutoff: str) -> int:
         raise _unimplemented(self.name)
 
     def write_aggregate(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
@@ -182,6 +194,7 @@ def get_storage_backend(table_group: str) -> StorageBackend:
     backend = _backends.get(key)
     if backend is None:
         backend = builder()
+        backend.retention_group = table_group
         _backends[key] = backend
     return backend
 
