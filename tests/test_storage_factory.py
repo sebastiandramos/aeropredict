@@ -10,6 +10,7 @@ from aeropredict.storage_factory import (
     get_storage_backend,
     reset_backends,
 )
+from aeropredict.storage_turso import TursoBackend as RealTursoBackend
 
 
 class FakeBackend:
@@ -76,16 +77,32 @@ def test_protocol_exposes_delete_entity():
     assert callable(StorageBackend.delete_entity)
     backend = TursoBackend()
     assert callable(backend.delete_entity)
-    with pytest.raises(NotImplementedError, match="not wired"):
-        backend.delete_entity("raw", {"flight_date": "2026-11-29"})
+    # The real adapter validates ownership before touching a connection.
+    with pytest.raises(ValueError, match="turso"):
+        backend.delete_entity("users", {"user_id": "u1"})
 
 
 def test_protocol_exposes_delete_older_than():
     assert callable(StorageBackend.delete_older_than)
     backend = TursoBackend()
     assert callable(backend.delete_older_than)
-    with pytest.raises(NotImplementedError, match="not wired"):
-        backend.delete_older_than("2026-10-30")
+    assert type(backend) is RealTursoBackend
+    assert backend.delete_older_than.__func__ is RealTursoBackend.delete_older_than
+
+
+def test_free_factory_returns_real_turso_backend_for_routed_groups(monkeypatch):
+    assert TursoBackend is RealTursoBackend
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    monkeypatch.setenv("FREE_ROUTES", "raw:turso,ops:turso")
+    reset_backends()
+
+    for group in ("raw", "ops"):
+        backend = get_storage_backend(group)
+        assert type(backend) is RealTursoBackend
+        assert backend.retention_group == group
+        assert backend.delete_older_than.__func__ is RealTursoBackend.delete_older_than
+
+    reset_backends()
 
 
 def test_free_factory_binds_group_for_retention(monkeypatch):

@@ -6,6 +6,7 @@ used. The assertion fixed by the brief is kept verbatim.
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 from datetime import date
 
@@ -13,6 +14,8 @@ import pytest
 
 from aeropredict import storage_factory
 from aeropredict.storage_factory import reset_backends
+from aeropredict.storage_turso import TursoBackend as RealTursoBackend
+from aeropredict.storage_turso import apply_schema
 from scripts import apply_free_retention as retention
 from scripts.apply_free_retention import apply_retention
 
@@ -139,3 +142,42 @@ def test_invalid_retention_window_fails_before_deleting(monkeypatch):
         apply_retention(date(2026, 11, 29))
 
     assert backend.calls == []
+
+
+def test_apply_retention_reaches_real_turso_backend(monkeypatch):
+    """No factory patch: only the SQL connection is replaced with SQLite."""
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    monkeypatch.setenv("FREE_ROUTES", "raw:turso,ops:turso")
+    monkeypatch.delenv("TURSO_DATABASE_URL", raising=False)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    apply_schema(conn)
+    conn.execute("ALTER TABLE raw ADD COLUMN flight_date TEXT")
+    conn.execute("ALTER TABLE raw ADD COLUMN icao24 TEXT")
+    conn.execute("ALTER TABLE ops ADD COLUMN scheduled_local TEXT")
+    conn.execute("ALTER TABLE ops ADD COLUMN flight_number TEXT")
+    conn.executemany(
+        "INSERT INTO raw (flight_date, icao24) VALUES (?, ?)",
+        [("2026-10-29", "old"), ("2026-10-30", "cutoff"), ("2026-11-29", "new")],
+    )
+    conn.executemany(
+        "INSERT INTO ops (scheduled_local, flight_number) VALUES (?, ?)",
+        [("2026-11-21", "old"), ("2026-11-22", "cutoff")],
+    )
+    conn.commit()
+    monkeypatch.setattr(RealTursoBackend, "_connect", lambda self: conn)
+
+    result = apply_retention(date(2026, 11, 29))
+
+    assert result == {"ops": 1, "raw": 1}
+    assert type(storage_factory.get_storage_backend("raw")) is RealTursoBackend
+    assert type(storage_factory.get_storage_backend("ops")) is RealTursoBackend
+    assert [
+        row["icao24"] for row in conn.execute("SELECT icao24 FROM raw ORDER BY icao24")
+    ] == ["cutoff", "new"]
+    assert [
+        row["flight_number"]
+        for row in conn.execute("SELECT flight_number FROM ops ORDER BY flight_number")
+    ] == ["cutoff"]

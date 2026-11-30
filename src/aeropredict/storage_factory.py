@@ -5,8 +5,7 @@ concrete adapter. ``medallion`` keeps the current pipeline behaviour; ``free``
 resolves the owner of each table group from ``FREE_ROUTES`` (see
 :mod:`aeropredict.storage_config`). Concrete adapters are wired in lazily so
 that importing this module never loads a pymongo, libSQL, MotherDuck or Neon
-client. Atlas, MotherDuck and Neon use their real adapters; Turso stays as a
-placeholder until its own task wires it in.
+client. Atlas, Turso, MotherDuck and Neon use their real adapters.
 """
 
 from __future__ import annotations
@@ -122,13 +121,6 @@ class _BackendPlaceholder:
         raise _unimplemented(self.name)
 
 
-class TursoBackend(_BackendPlaceholder):
-    """Placeholder for the Turso/libSQL adapter."""
-
-    def __init__(self) -> None:
-        super().__init__("turso")
-
-
 _backends: dict[tuple[str, str], StorageBackend] = {}
 
 
@@ -138,6 +130,10 @@ def __getattr__(name: str) -> object:
         from aeropredict.storage_atlas import AtlasBackend as RealAtlasBackend
 
         return RealAtlasBackend
+    if name == "TursoBackend":
+        from aeropredict.storage_turso import TursoBackend as RealTursoBackend
+
+        return RealTursoBackend
     if name == "MotherDuckBackend":
         from aeropredict.storage_motherduck import MotherDuckBackend as RealMotherDuckBackend
 
@@ -153,6 +149,11 @@ def _free_backend_builder(backend_name: str) -> Callable[[], StorageBackend]:
     """Resolve a free backend constructor without importing its client here."""
     module = sys.modules[__name__]
 
+    def make_turso() -> StorageBackend:
+        builder: Callable[..., StorageBackend] = module.TursoBackend
+        # Credentials are resolved in _connect(), before the first operation.
+        return builder()
+
     def make_motherduck() -> StorageBackend:
         builder: Callable[..., StorageBackend] = module.MotherDuckBackend
         # Credentials are re-checked in _connect(), before the first operation.
@@ -163,7 +164,7 @@ def _free_backend_builder(backend_name: str) -> Callable[[], StorageBackend]:
         return builder(validate_credentials=False)
 
     builders: dict[str, Callable[[], StorageBackend]] = {
-        "turso": TursoBackend,
+        "turso": make_turso,
         "motherduck": make_motherduck,
         "neon": make_neon,
     }
