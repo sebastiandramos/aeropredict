@@ -24,6 +24,7 @@ from scripts.migrate_medallion_to_free import (  # noqa: E402
     _WINDOW_TABLES,
     STATE_GROUPS,
     WINDOW_GROUPS,
+    MedallionSource,
     _backend_for_mode,
     migrate_all,
     migrate_state_group,
@@ -268,6 +269,71 @@ def test_ownership_rejects_unsupported_owner(monkeypatch):
     monkeypatch.setenv("FREE_ROUTES", routes)
     with pytest.raises(ValueError, match="Unsupported"):
         validate_ownership()
+
+
+class FakeCheckpointCollection:
+    """Minimal legacy Mongo collection returning the given documents."""
+
+    def __init__(self, docs: list[dict]) -> None:
+        self.docs = docs
+
+    def find(self, filters: dict, batch_size: int) -> Iterator[dict]:
+        assert filters == {}
+        assert batch_size > 0
+        yield from self.docs
+
+
+class FakeCheckpointDatabase:
+    """Minimal legacy database exposing checkpoint collections by name."""
+
+    def __init__(self, collections: dict[str, FakeCheckpointCollection]) -> None:
+        self.collections = collections
+
+    def list_collection_names(self) -> list[str]:
+        return list(self.collections)
+
+    def __getitem__(self, name: str) -> FakeCheckpointCollection:
+        return self.collections[name]
+
+
+def test_legacy_checkpoints_preserve_airports_dates_and_value(monkeypatch):
+    database = FakeCheckpointDatabase(
+        {
+            "checkpoints_bronze_extract": FakeCheckpointCollection(
+                [{"_id": "2026-11-29", "airports": ["LEMD", "LEBL"]}]
+            ),
+            "checkpoints_bronze_to_silver": FakeCheckpointCollection(
+                [{"_id": "dates_done", "dates": ["2026-11-28", "2026-11-29"]}]
+            ),
+            "checkpoints_check_alerts": FakeCheckpointCollection(
+                [{"_id": "last_run", "value": "2026-11-29T00:00:00Z"}]
+            ),
+            "checkpoints_unknown": FakeCheckpointCollection([{"_id": "nothing"}]),
+        }
+    )
+    monkeypatch.setattr(MedallionSource, "_database", staticmethod(lambda: database))
+    source = MedallionSource(object())
+
+    rows = list(source.iterate("checkpoints", {}, 500))
+
+    assert rows == [
+        {"source": "bronze_extract", "key": "2026-11-29", "value": ["LEMD", "LEBL"]},
+        {
+            "source": "bronze_to_silver",
+            "key": "dates_done",
+            "value": ["2026-11-28", "2026-11-29"],
+        },
+        {"source": "check_alerts", "key": "last_run", "value": "2026-11-29T00:00:00Z"},
+    ]
+    assert all(row["value"] is not None for row in rows)
+
+    target = RecordingBackend()
+    assert migrate_state_group(source, target, "checkpoints") == 3
+    assert target.checkpoint_calls == [
+        ("bronze_extract", "2026-11-29", ["LEMD", "LEBL"]),
+        ("bronze_to_silver", "dates_done", ["2026-11-28", "2026-11-29"]),
+        ("check_alerts", "last_run", "2026-11-29T00:00:00Z"),
+    ]
 
 
 def test_rerun_does_not_duplicate_rows_when_backend_dedupes():

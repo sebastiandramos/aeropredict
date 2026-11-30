@@ -346,7 +346,18 @@ class MedallionSource:
             for doc in collection.find({}, batch_size=self.batch_size):
                 if doc.get("_id") is None:
                     continue
-                yield {"source": source, "key": str(doc["_id"]), "value": doc.get("value")}
+                # checkpoint_mongo.py uses three payload shapes: {airports: [...]},
+                # {dates: [...]} and an arbitrary BSON {value: ...}. Never emit
+                # value=None for a document that has no checkpoint payload.
+                if "airports" in doc:
+                    value: Any = list(doc["airports"])
+                elif "dates" in doc:
+                    value = list(doc["dates"])
+                elif "value" in doc:
+                    value = doc["value"]
+                else:
+                    continue
+                yield {"source": source, "key": str(doc["_id"]), "value": value}
 
 
 def main(argv: list[str] | None = None) -> int:
