@@ -92,38 +92,59 @@ def _mark_free_gold_date(target_date: date_type) -> None:
     )
 
 
+_COLLECTOR_MARKERS = ("source", "endpoint", "params", "response")
+_FLIGHT_IDENTITY_FIELDS = ("first_seen", "callsign", "flight_date")
+
+
+def _free_flight_date(value: Any) -> str | None:
+    """Normalize a stored date to ``YYYY-MM-DD``; return None when unusable."""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date_type):
+        return value.isoformat()
+    if isinstance(value, str):
+        try:
+            return date_type.fromisoformat(value.strip()[:10]).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
 def _free_rows_for_date(
     ops: Any, target_date: date_type, explicit_date: bool
 ) -> list[dict[str, Any]]:
+    """Select genuine flight rows for ``target_date`` in one deterministic pass.
+
+    Collector payloads and transformed entities share the ``ops`` table; neither
+    is a flight. Rows without a usable date are discarded instead of collapsing
+    into a phantom ``(None, None, None, "None")`` key. An exact query is never
+    used as an entry point: stored dates can be ``YYYY-MM-DD``, datetime objects
+    or ISO strings, and all of them must be visible in the same pass.
+    """
     page_limit = 100000
-    rows = ops.query("ops", {"flight_date": target_date.isoformat()}, (), page_limit)
-    if not rows:
-        # Some backends store a datetime ISO string that never matches the exact
-        # YYYY-MM-DD filter. Read one bounded page and let the prefix loop below
-        # select the matching rows.
+    if hasattr(ops, "iterate"):
+        rows = ops.iterate("ops", {}, page_limit)
+    else:
         rows = ops.query("ops", {}, (), page_limit)
 
+    wanted = target_date.isoformat()
     selected: list[dict[str, Any]] = []
     seen: set[tuple[Any, ...]] = set()
     for row in rows:
-        value = row.get("flight_date")
-        if value is None:
-            keep = explicit_date
-        else:
-            if isinstance(value, datetime):
-                value = value.date()
-            if isinstance(value, date_type):
-                keep = value == target_date
-            else:
-                keep = str(value)[:10] == target_date.isoformat()
-        if not keep:
+        if any(row.get(marker) is not None for marker in _COLLECTOR_MARKERS):
             continue
-        key = (
-            row.get("icao24"),
-            row.get("first_seen"),
-            row.get("callsign"),
-            str(value),
-        )
+        if not row.get("icao24") or not any(
+            row.get(field) for field in _FLIGHT_IDENTITY_FIELDS
+        ):
+            continue
+        normalized = _free_flight_date(row.get("flight_date"))
+        if normalized is None and explicit_date:
+            # Historical Silver docs have no flight_date; their UTC first_seen
+            # still provides a usable day when a date was requested explicitly.
+            normalized = _free_flight_date(row.get("first_seen"))
+        if normalized != wanted:
+            continue
+        key = (row.get("icao24"), row.get("first_seen"), row.get("callsign"), normalized)
         if key in seen:
             continue
         seen.add(key)

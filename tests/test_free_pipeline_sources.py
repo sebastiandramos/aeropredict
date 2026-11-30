@@ -165,6 +165,91 @@ def test_datetime_iso_flight_date_is_aggregated_without_duplicates(
     ]
 
 
+def test_mixed_ops_rows_only_count_valid_flights_for_explicit_date(
+    free_backends: TursoBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Collector rows and date-less flights must not inflate ``derived.total``."""
+    moment = datetime(2026, 11, 29, 10, 0, tzinfo=UTC)
+    previous = datetime(2026, 11, 28, 10, 0, tzinfo=UTC)
+    free_backends.write_raw("ops", [
+        {
+            "icao24": "abc123",
+            "callsign": "IB123",
+            "first_seen": moment.isoformat(),
+            "last_seen": moment.isoformat(),
+            "flight_date": _DATE,
+        },
+        {
+            "icao24": "def456",
+            "callsign": "VY456",
+            "first_seen": moment.isoformat(),
+            "last_seen": moment.isoformat(),
+            "flight_date": "2026-11-29T00:00:00+00:00",
+        },
+        {
+            "source": "weather_openmeteo",
+            "endpoint": "free://weather_openmeteo",
+            "params": "{}",
+            "response": "{}",
+            "fetched_at": moment.isoformat(),
+            "flight_date": None,
+        },
+        {
+            "icao24": "ghi789",
+            "callsign": "UX789",
+            "first_seen": previous.isoformat(),
+            "last_seen": previous.isoformat(),
+            "flight_date": None,
+        },
+        {
+            "icao24": "jkl000",
+            "callsign": "LH000",
+            "first_seen": previous.isoformat(),
+            "last_seen": previous.isoformat(),
+            "flight_date": "2026-11-28",
+        },
+    ], ("flight_date",))
+
+    gold = _gold(monkeypatch)
+    assert gold.main(["--date", _DATE]) == 0
+
+    derived = free_backends.query("derived", {}, (), 100000)
+    assert derived == [{"day": _DATE, "total": 2}]
+    assert all(row.get("day") not in (None, "None") for row in derived)
+    assert all(row.get("total") not in (None, "None") for row in derived)
+    source_fields = ("icao24", "callsign", "source", "endpoint", "params", "response")
+    assert all(not any(field in row for field in source_fields) for row in derived)
+
+
+def test_exact_and_iso_flight_dates_are_both_counted(
+    free_backends: TursoBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An exact date must not hide a second flight stored as ISO datetime."""
+    moment = datetime(2026, 11, 29, 10, 0, tzinfo=UTC)
+    free_backends.write_raw("ops", [
+        {
+            "icao24": "abc123",
+            "callsign": "IB123",
+            "first_seen": moment.isoformat(),
+            "last_seen": moment.isoformat(),
+            "flight_date": _DATE,
+        },
+        {
+            "icao24": "def456",
+            "callsign": "VY456",
+            "first_seen": moment.isoformat(),
+            "last_seen": moment.isoformat(),
+            "flight_date": "2026-11-29T10:00:00Z",
+        },
+    ], ("icao24", "first_seen", "callsign"))
+
+    gold = _gold(monkeypatch)
+    assert gold.main(["--date", _DATE]) == 0
+    assert free_backends.query("derived", {"day": _DATE}, ("day", "total"), 10) == [
+        {"day": _DATE, "total": 2}
+    ]
+
+
 def test_six_collector_sources_are_promoted_from_ops_without_delta(
     free_backends: TursoBackend, monkeypatch: pytest.MonkeyPatch
 ) -> None:
