@@ -46,7 +46,7 @@ jobs:
           cache: pip
 
       - name: Instalar dependencias
-        run: pip install -e ".[api,ml]"
+        run: pip install -e ".[api,ml,free]"
 
       - uses: dopplerhq/cli-action@v3
 

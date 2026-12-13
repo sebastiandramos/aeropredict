@@ -54,7 +54,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Instalar dependencias
-        run: pip install -e .
+        run: pip install -e ".[free]"
       - uses: dopplerhq/cli-action@v3
       - name: Extraer OpenSky → Bronze Delta (R2)
         run: doppler run -- python scripts/extract_opensky_to_bronze.py --days 2
@@ -78,7 +78,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Instalar dependencias
-        run: pip install -e .
+        run: pip install -e ".[free]"
       - uses: dopplerhq/cli-action@v3
       - name: Extraer Open-Meteo → Bronze Delta (R2)
         continue-on-error: true
@@ -125,7 +125,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Instalar dependencias
-        run: pip install -e .
+        run: pip install -e ".[free]"
       - uses: dopplerhq/cli-action@v3
       - name: Bronze Delta (R2) → Silver free (Turso ops, flights + weather)
         run: doppler run -- python scripts/bronze_to_silver.py
@@ -144,7 +144,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Instalar dependencias
-        run: pip install -e .
+        run: pip install -e ".[free]"
       - uses: dopplerhq/cli-action@v3
       - name: Silver → Derived free (flights)
         run: doppler run -- python scripts/silver_to_gold.py
@@ -163,7 +163,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Instalar dependencias
-        run: pip install -e .
+        run: pip install -e ".[free]"
       - uses: dopplerhq/cli-action@v3
       - name: Sync entity tables (flights, aircraft, weather) → Derived free
         run: doppler run -- python scripts/silver_to_gold_entities.py
@@ -182,7 +182,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Instalar dependencias
-        run: pip install -e .
+        run: pip install -e ".[free]"
       - uses: dopplerhq/cli-action@v3
       - name: Build feature_store (Turso)
         run: doppler run -- python scripts/build_feature_store.py
