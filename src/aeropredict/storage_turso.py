@@ -348,11 +348,26 @@ class TursoBackend:
         key_fields = ("alert_id",) if "alert_id" in row else ("user_id", "flight_key", "severity")
         return self._upsert_rows("alerts", [row], key_fields)
 
-    def _row_to_dict(self, row: Any, columns: tuple[str, ...]) -> dict[str, Any]:
+    @staticmethod
+    def _cursor_columns(cursor: Any) -> tuple[str, ...]:
+        description = getattr(cursor, "description", None)
+        if not description:
+            return ()
+        return tuple(str(item[0]) for item in description)
+
+    def _row_to_dict(
+        self,
+        row: Any,
+        columns: tuple[str, ...],
+        cursor_columns: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
         if _row_supports_mapping(row):
             data = {k: row[k] for k in row.keys()}
+        elif cursor_columns:
+            # Remote libSQL/Hrana rows are plain sequences; name them via cursor.description.
+            data = {str(name): value for name, value in zip(cursor_columns, row, strict=False)}
         else:
-            # fallback - should not happen with sqlite3.Row
+            # Last resort: positional names when the cursor exposes no description.
             data = {str(i): v for i, v in enumerate(row)}
         if columns:
             return {col: data.get(col) for col in columns}
@@ -371,8 +386,10 @@ class TursoBackend:
         if limit is not None and limit >= 0:
             sql += " LIMIT ?"
             params = (*params, int(limit))
-        rows = conn.execute(sql, params).fetchall()
-        return [self._row_to_dict(row, columns) for row in rows]
+        cursor = conn.execute(sql, params)
+        names = self._cursor_columns(cursor)
+        rows = cursor.fetchall()
+        return [self._row_to_dict(row, columns, names) for row in rows]
 
     def count(self, group: str, filters: dict) -> int:
         table = _assert_identifier(group, "group")
@@ -414,14 +431,16 @@ class TursoBackend:
         where, params = self._where(filters)
         offset = 0
         while True:
-            rows = conn.execute(
+            cursor = conn.execute(
                 f"SELECT * FROM {_quote(table)}{where} LIMIT ? OFFSET ?",
                 (*params, batch, offset),
-            ).fetchall()
+            )
+            names = self._cursor_columns(cursor)
+            rows = cursor.fetchall()
             if not rows:
                 break
             for row in rows:
-                yield self._row_to_dict(row, ())
+                yield self._row_to_dict(row, (), names)
             if len(rows) < batch:
                 break
             offset += batch
