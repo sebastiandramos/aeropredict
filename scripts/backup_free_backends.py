@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Dump every persistent free backend into a dated, Bucket-Locked R2 object.
+"""Dump every persistent free backend into a dated R2 object.
 
 One backup key is produced for each of the four persistent free backends
 (Atlas, Turso, MotherDuck and Neon). The table groups included in each dump are
 resolved from the canonical ``FREE_ROUTES`` map through the storage factory, so
 a group is read exactly once from its single owner. Rows are serialized as JSON
-lines, gzipped and uploaded with ``x-amz-object-lock-mode: COMPLIANCE``. Only
-the newest seven keys per backend are retained.
+lines and gzipped. When the bucket supports S3 Object Lock the upload requests
+COMPLIANCE mode; if the bucket does not support it the backup still uploads and
+logs a warning. Only the newest seven keys per backend are retained.
 
 Usage:
     doppler run -- python scripts/backup_free_backends.py [--destination r2://backups/free]
@@ -20,8 +21,6 @@ from __future__ import annotations
 
 import argparse
 import gzip
-import hashlib
-import hmac
 import json
 import logging
 import os
@@ -31,9 +30,6 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import quote, urlsplit
-from urllib.request import Request, urlopen
-from xml.etree import ElementTree
 
 from aeropredict import storage_factory
 from aeropredict.storage_config import get_free_routes
@@ -47,6 +43,19 @@ MAX_BACKUPS = 7
 BATCH_SIZE = 500
 DEFAULT_DESTINATION = "r2://backups/free"
 _REGION = "auto"
+
+
+def _s3_client():
+    import boto3
+
+    endpoint, access, secret, _bucket = _r2_settings()
+    return boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        aws_access_key_id=access,
+        aws_secret_access_key=secret,
+        region_name=_REGION,
+    )
 
 
 def _r2_settings() -> tuple[str, str, str, str]:
@@ -70,110 +79,72 @@ def _r2_settings() -> tuple[str, str, str, str]:
     return endpoint, access, secret, bucket
 
 
-def _r2_request(
-    method: str,
-    key: str,
-    payload: bytes = b"",
-    extra_headers: dict[str, str] | None = None,
-    query: dict[str, str] | None = None,
-) -> bytes:
-    """Perform a signed S3-compatible request against R2 using the stdlib."""
-    endpoint, access, secret, bucket = _r2_settings()
-    quoted_bucket = quote(bucket, safe="")
-    quoted_key = quote(key, safe="/~-._")
-    canonical_uri = f"/{quoted_bucket}/{quoted_key}"
-    url = f"{endpoint}{canonical_uri}"
-
-    canonical_query = ""
-    if query:
-        canonical_query = "&".join(
-            f"{quote(name, safe='~-._')}={quote(value, safe='~-._')}"
-            for name, value in sorted(query.items())
-        )
-        url = f"{url}?{canonical_query}"
-
-    now = datetime.now(UTC)
-    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
-    date_stamp = now.strftime("%Y%m%d")
-    payload_hash = hashlib.sha256(payload).hexdigest()
-    headers = {
-        "host": urlsplit(endpoint).netloc,
-        "x-amz-content-sha256": payload_hash,
-        "x-amz-date": amz_date,
-    }
-    headers.update({name.lower(): str(value) for name, value in (extra_headers or {}).items()})
-    canonical_headers = "".join(f"{name}:{headers[name].strip()}\n" for name in sorted(headers))
-    signed_headers = ";".join(sorted(headers))
-    canonical_request = (
-        f"{method}\n{canonical_uri}\n{canonical_query}\n"
-        f"{canonical_headers}{signed_headers}\n{payload_hash}"
-    )
-    scope = f"{date_stamp}/{_REGION}/s3/aws4_request"
-    string_to_sign = "\n".join(
-        (
-            "AWS4-HMAC-SHA256",
-            amz_date,
-            scope,
-            hashlib.sha256(canonical_request.encode()).hexdigest(),
-        )
-    )
-    signing_key = hmac.new(
-        ("AWS4" + secret).encode(), date_stamp.encode(), hashlib.sha256
-    ).digest()
-    for part in (_REGION, "s3", "aws4_request"):
-        signing_key = hmac.new(signing_key, part.encode(), hashlib.sha256).digest()
-    signature = hmac.new(signing_key, string_to_sign.encode(), hashlib.sha256).hexdigest()
-    request_headers = dict(headers)
-    request_headers["Authorization"] = (
-        f"AWS4-HMAC-SHA256 Credential={access}/{scope}, "
-        f"SignedHeaders={signed_headers}, Signature={signature}"
-    )
-
-    request = Request(url, data=payload or None, headers=request_headers, method=method)
-    with urlopen(request, timeout=30) as response:
-        return response.read()
-
-
 def upload(key: str, data: bytes, headers: dict[str, str]) -> None:
-    """Upload one gzipped dump to R2 with the supplied object-lock headers."""
-    _r2_request("PUT", key, bytes(data), extra_headers=headers)
+    """Upload one gzipped dump to R2.
+
+    Tries with the requested headers (including Object Lock) first. If the
+    bucket rejects Object Lock as unsupported, retries once without lock headers
+    so backups still work on buckets without Object Lock enabled.
+    """
+    _endpoint, _access, _secret, bucket = _r2_settings()
+    s3 = _s3_client()
+    extra: dict[str, str] = {}
+    lock = None
+    for k, v in (headers or {}).items():
+        if k.lower() == LOCK_HEADER:
+            lock = str(v)
+        else:
+            extra[k] = str(v)
+    kwargs = {"Bucket": bucket, "Key": key, "Body": bytes(data)}
+    if lock:
+        kwargs["ObjectLockMode"] = lock
+    kwargs.update(extra)
+    try:
+        s3.put_object(**kwargs)
+        return
+    except Exception as exc:
+        msg = str(exc).lower()
+        lock_requested = lock is not None
+        unsupported = lock_requested and (
+            "not implemented" in msg
+            or "object lock" in msg
+            or "objectlock" in msg
+            or "x-amz-object-lock" in msg
+        )
+        if not unsupported:
+            raise
+        logger.warning("R2 bucket does not support Object Lock; uploading without lock for %s", key)
+        kwargs.pop("ObjectLockMode", None)
+        s3.put_object(**kwargs)
 
 
 def list_keys(prefix: str) -> list[str]:
     """List all R2 keys under ``prefix``, following S3 pagination tokens."""
+    _endpoint, _access, _secret, bucket = _r2_settings()
+    s3 = _s3_client()
     keys: list[str] = []
     token: str | None = None
     while True:
-        query = {"list-type": "2", "prefix": prefix}
+        kwargs = {"Bucket": bucket, "Prefix": prefix}
         if token:
-            query["continuation-token"] = token
-        root = ElementTree.fromstring(_r2_request("GET", "", query=query))
-        nodes = list(root.iter())
-        keys.extend(
-            node.text
-            for node in nodes
-            if node.tag.rsplit("}", 1)[-1] == "Key" and node.text
-        )
-        truncated = any(
-            node.tag.rsplit("}", 1)[-1] == "IsTruncated" and node.text == "true"
-            for node in nodes
-        )
-        next_token = next(
-            (
-                node.text
-                for node in nodes
-                if node.tag.rsplit("}", 1)[-1] == "NextContinuationToken" and node.text
-            ),
-            None,
-        )
-        if not truncated or not next_token:
+            kwargs["ContinuationToken"] = token
+        resp = s3.list_objects_v2(**kwargs)
+        for item in resp.get("Contents", []) or []:
+            key = item.get("Key")
+            if key:
+                keys.append(key)
+        if not resp.get("IsTruncated"):
             return keys
-        token = next_token
+        token = resp.get("NextContinuationToken")
+        if not token:
+            return keys
 
 
 def delete_key(key: str) -> None:
     """Delete one stale backup key (never called for the newest seven)."""
-    _r2_request("DELETE", key)
+    _endpoint, _access, _secret, bucket = _r2_settings()
+    s3 = _s3_client()
+    s3.delete_object(Bucket=bucket, Key=key)
 
 
 def _key_prefix(destination: str) -> str:

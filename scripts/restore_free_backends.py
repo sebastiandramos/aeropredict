@@ -18,17 +18,12 @@ from __future__ import annotations
 
 import argparse
 import gzip
-import hashlib
-import hmac
 import json
 import logging
 import os
 import re
 import tempfile
-from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import quote, urlsplit
-from urllib.request import Request, urlopen
 
 logger = logging.getLogger(__name__)
 _REGION = "auto"
@@ -55,53 +50,20 @@ def _r2_settings() -> tuple[str, str, str, str]:
     return endpoint, access, secret, bucket
 
 
-def _r2_request(key: str) -> bytes:
-    """Perform a signed S3-compatible GET against R2 using the stdlib."""
-    endpoint, access, secret, bucket = _r2_settings()
-    canonical_uri = f"/{quote(bucket, safe='')}/{quote(key, safe='/~-._')}"
-    now = datetime.now(UTC)
-    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
-    date_stamp = now.strftime("%Y%m%d")
-    payload_hash = hashlib.sha256(b"").hexdigest()
-    headers = {
-        "host": urlsplit(endpoint).netloc,
-        "x-amz-content-sha256": payload_hash,
-        "x-amz-date": amz_date,
-    }
-    canonical_headers = "".join(f"{name}:{headers[name]}\n" for name in sorted(headers))
-    signed_headers = ";".join(sorted(headers))
-    canonical_request = (
-        f"GET\n{canonical_uri}\n\n{canonical_headers}{signed_headers}\n{payload_hash}"
-    )
-    scope = f"{date_stamp}/{_REGION}/s3/aws4_request"
-    string_to_sign = "\n".join(
-        (
-            "AWS4-HMAC-SHA256",
-            amz_date,
-            scope,
-            hashlib.sha256(canonical_request.encode()).hexdigest(),
-        )
-    )
-    signing_key = hmac.new(
-        ("AWS4" + secret).encode(), date_stamp.encode(), hashlib.sha256
-    ).digest()
-    for part in (_REGION, "s3", "aws4_request"):
-        signing_key = hmac.new(signing_key, part.encode(), hashlib.sha256).digest()
-    signature = hmac.new(signing_key, string_to_sign.encode(), hashlib.sha256).hexdigest()
-    request_headers = dict(headers)
-    request_headers["Authorization"] = (
-        f"AWS4-HMAC-SHA256 Credential={access}/{scope}, "
-        f"SignedHeaders={signed_headers}, Signature={signature}"
-    )
-
-    request = Request(f"{endpoint}{canonical_uri}", headers=request_headers, method="GET")
-    with urlopen(request, timeout=30) as response:
-        return response.read()
-
-
 def download(key: str) -> bytes:
     """Read one gzipped backup object from R2."""
-    return _r2_request(key)
+    import boto3
+
+    endpoint, access, secret, bucket = _r2_settings()
+    s3 = boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        aws_access_key_id=access,
+        aws_secret_access_key=secret,
+        region_name=_REGION,
+    )
+    obj = s3.get_object(Bucket=bucket, Key=key)
+    return obj["Body"].read()
 
 
 def _safe_name(value: str) -> str:

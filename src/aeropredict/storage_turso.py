@@ -35,9 +35,23 @@ def _quote(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+def _set_busy_timeout(connection: Any) -> None:
+    """Best-effort busy timeout; remote Turso/Hrana may reject PRAGMA."""
+    try:
+        connection.execute("PRAGMA busy_timeout=5000")
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "not allowed" in msg or "sql_parse_error" in msg or "parse" in msg:
+            return
+        # Ignore unsupported PRAGMA on non-sqlite/libsql engines; keep local sqlite strict.
+        if "pragma" in msg and "syntax" in msg:
+            return
+        raise
+
+
 def apply_schema(connection: Any) -> None:
     """Create the base Turso/libSQL tables if they do not exist."""
-    connection.execute("PRAGMA busy_timeout=5000")
+    _set_busy_timeout(connection)
     for table in _SCHEMA_TABLES:
         connection.execute(
             f"CREATE TABLE IF NOT EXISTS {_quote(table)} (_rowid INTEGER PRIMARY KEY AUTOINCREMENT)"
@@ -99,7 +113,7 @@ class TursoBackend:
             import libsql  # type: ignore[import-not-found]
 
             self._connection = libsql.connect(database=self._url, auth_token=self._auth_token)
-        self._connection.execute("PRAGMA busy_timeout=5000")
+        _set_busy_timeout(self._connection)
         return self._connection
 
     def close(self) -> None:

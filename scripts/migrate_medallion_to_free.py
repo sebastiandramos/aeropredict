@@ -178,11 +178,42 @@ def validate_ownership() -> dict[str, str]:
     return owners
 
 
+def _normalize_value(value: Any) -> Any:
+    """Make Mongo/BSON values safe for free backends (JSON/SQLite/libSQL)."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    # datetime/date
+    if hasattr(value, "isoformat"):
+        try:
+            return value.isoformat()
+        except Exception:
+            pass
+    # bson ObjectId / Decimal128 / other scalar-like objects
+    type_name = type(value).__name__
+    if type_name in {"ObjectId", "Decimal128", "UUID"}:
+        return str(value)
+    if isinstance(value, dict):
+        return {str(k): _normalize_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_normalize_value(v) for v in value]
+    # bytes
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    # fallback
+    return str(value)
+
+
 def _clean_row(row: dict, group: str) -> dict:
-    """Return a writable copy; Atlas groups cannot update an immutable ``_id``."""
-    clean = dict(row)
-    if group in STATE_GROUPS:
-        clean.pop("_id", None)
+    """Return a writable copy safe for free backends.
+
+    Drops Mongo ``_id`` (immutable on Atlas; meaningless in SQL backends) and
+    normalizes BSON/Python types to JSON/SQL-safe scalars.
+    """
+    clean = {}
+    for key, value in row.items():
+        if key == "_id":
+            continue
+        clean[str(key)] = _normalize_value(value)
     return clean
 
 
@@ -323,7 +354,17 @@ class MedallionSource:
         if group == "checkpoints":
             yield from self._legacy_checkpoints()
             return
-        yield from self.backend.iterate(group, filters, batch_size)
+        try:
+            yield from self.backend.iterate(group, filters, batch_size)
+        except Exception as exc:
+            # predictions/alerts are SQL-backed in medallion but the table may not
+            # exist yet; treat a missing source table as empty so migration is
+            # idempotent and safe on partially-initialized environments.
+            msg = str(exc).lower()
+            name = type(exc).__name__.lower()
+            if "undefinedtable" in name or "does not exist" in msg or "no such table" in msg:
+                return
+            raise
 
     @staticmethod
     def _database() -> Any:
