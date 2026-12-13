@@ -8,10 +8,13 @@ name: Pipeline de extracción diaria
 #    (p.ej. Open-Meteo archive) no agote el timeout del job crítico ni bloquee
 #    las etapas downstream (aislamiento de fallos). OurAirports se movió a un
 #    workflow semanal propio (ourairports-weekly.yml): es un snapshot cuasi-estático.
-# 2) Bronze → Silver: promote Bronze data a MongoDB
+# 2) Bronze → Silver: promote Bronze data a los backends free (Turso ops)
 # 3) Silver → Gold (flights): agrega vuelos en tablas analíticas
-# 4) Entity sync: copia entidades raw (flights, aircraft, weather) a Gold
-# 5) Feature store: construye la tabla gold.feature_store
+# 4) Entity sync: copia entidades raw (flights, aircraft, weather) a Derived
+# 5) Feature store: construye la tabla feature_store y aplica retención free
+#
+# Modo de almacenamiento: DATA_BACKEND=free — una sola copia lógica por fila,
+# sin Mongo Silver ni Postgres Gold en la ruta diaria (ver docs/superpowers).
 
 on:
   schedule:
@@ -34,6 +37,10 @@ concurrency:
 
 env:
   OPENSKY_DELTA_ROOT: s3://aeropredict-landing-zone
+  # Backends federados gratuitos (Turso raw/ops/feature_store, MotherDuck
+  # derived, Atlas M0 para estado de app). La activación de modo se controla
+  # aquí, por workflow: DATA_BACKEND no vive en Doppler.
+  DATA_BACKEND: free
 
 jobs:
   extract:
@@ -120,7 +127,7 @@ jobs:
       - name: Instalar dependencias
         run: pip install -e .
       - uses: dopplerhq/cli-action@v3
-      - name: Bronze Delta (R2) → MongoDB Atlas (flights + weather)
+      - name: Bronze Delta (R2) → Silver free (Turso ops, flights + weather)
         run: doppler run -- python scripts/bronze_to_silver.py
         env:
           DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
@@ -139,7 +146,7 @@ jobs:
       - name: Instalar dependencias
         run: pip install -e .
       - uses: dopplerhq/cli-action@v3
-      - name: MongoDB Atlas → Neon PostgreSQL (flights)
+      - name: Silver → Derived free (flights)
         run: doppler run -- python scripts/silver_to_gold.py
         env:
           DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
@@ -158,7 +165,7 @@ jobs:
       - name: Instalar dependencias
         run: pip install -e .
       - uses: dopplerhq/cli-action@v3
-      - name: Sync MongoDB entity tables (flights, aircraft, weather) → PostgreSQL
+      - name: Sync entity tables (flights, aircraft, weather) → Derived free
         run: doppler run -- python scripts/silver_to_gold_entities.py
         env:
           DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
@@ -177,7 +184,12 @@ jobs:
       - name: Instalar dependencias
         run: pip install -e .
       - uses: dopplerhq/cli-action@v3
-      - name: Build gold.feature_store
+      - name: Build feature_store (Turso)
         run: doppler run -- python scripts/build_feature_store.py
+        env:
+          DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
+      - name: Aplicar retención free (raw 30d / AENA 7d)
+        continue-on-error: true
+        run: doppler run -- python scripts/apply_free_retention.py
         env:
           DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}

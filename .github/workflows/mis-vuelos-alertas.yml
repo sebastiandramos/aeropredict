@@ -27,6 +27,11 @@ concurrency:
   group: mis-vuelos-alertas
   cancel-in-progress: false
 
+env:
+  # Estado de app (users/subscriptions/alerts/predictions) en Atlas M0 vía
+  # FREE_ROUTES; sin Mongo Silver ni gold.alerts en la ruta.
+  DATA_BACKEND: free
+
 jobs:
   check-alerts:
     name: Check alerts
