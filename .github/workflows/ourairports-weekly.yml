@@ -34,7 +34,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Instalar dependencias
-        run: pip install -e .
+        run: pip install -e ".[free]"
       - uses: dopplerhq/cli-action@v3
       - name: Collect OurAirports (airports + runways) → bronze/ourairports_*
         continue-on-error: true
