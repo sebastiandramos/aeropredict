@@ -732,3 +732,31 @@ def test_prune_aena_history_uses_seven_day_cutoff(monkeypatch):
     # Solo borra snapshots ya sincronizados a Gold
     assert "$and" in collection.query
     assert collection.query["$and"][1]["snapshot_at_utc"]["$lte"] == "2026-10-20T00:00:00+00:00"
+
+
+def test_prune_aena_history_does_not_delete_when_gold_has_no_watermark(monkeypatch):
+    class FakeDeleteCollection:
+        def delete_many(self, query):
+            raise AssertionError("no hay snapshots sincronizados a Gold; no debe borrarse nada")
+
+    class FakeGoldCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql):
+            pass
+
+        def fetchone(self):
+            return (None,)
+
+    class FakeGoldConn:
+        def cursor(self):
+            return FakeGoldCursor()
+
+    monkeypatch.setattr(entities, "get_gold_conn", lambda: FakeGoldConn())
+    deleted = entities._prune_aena_history({"aena_infovuelos": FakeDeleteCollection()})
+
+    assert deleted == 0

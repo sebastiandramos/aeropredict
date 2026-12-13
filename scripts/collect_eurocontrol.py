@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import logging
 import shutil
 import sys
@@ -43,6 +44,35 @@ TABLE_NAME = "eurocontrol_pru"
 # Último CSV del juego anual → snapshot (overwrite). La tabla queda con el
 # último juego anual: los 2 primeros en append + este en overwrite.
 SNAPSHOT_FILENAME = "all_pre_departure_delays"
+_BRONZE_KEYS = ("source", "endpoint", "params")
+
+
+def _is_free_mode() -> bool:
+    from aeropredict.storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str):
+    """Resolve the owning backend only when it is actually needed."""
+    from aeropredict.storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
+def _write_free(
+    filename: str, endpoint: str, params: dict[str, Any], text: str
+) -> int:
+    """Write one PRU CSV to ``ops`` in the configured backend."""
+    row = {
+        "source": TABLE_NAME,
+        "endpoint": endpoint,
+        "params": json.dumps(params, sort_keys=True, default=str),
+        "response": text,
+        "dataset": filename,
+        "fetched_at": datetime.now(UTC).isoformat(),
+    }
+    return _backend("ops").write_raw("ops", [row], _BRONZE_KEYS)
 
 
 def _csv_stats(text: str) -> tuple[int, int]:
@@ -144,7 +174,9 @@ def collect_eurocontrol(
             if text is None:
                 continue
             params: dict[str, Any] = {"filename": filename, "year": year}
-            if filename == SNAPSHOT_FILENAME:
+            if _is_free_mode():
+                _write_free(filename, pru_url(filename, year), params, text)
+            elif filename == SNAPSHOT_FILENAME:
                 write_raw_snapshot(
                     TABLE_NAME, pru_url(filename, year), params, text, delta_root,
                 )

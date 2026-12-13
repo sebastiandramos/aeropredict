@@ -10,6 +10,7 @@ import argparse
 import json
 import logging
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,35 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger(__name__)
 
 DELAY_BETWEEN_REQUESTS = 1.0  # segundos
+_BRONZE_KEYS = ("source", "callsign", "flight_date")
+_SCHEDULE_KEYS = ("callsign", "flight_date")
+
+
+def _is_free_mode() -> bool:
+    from aeropredict.storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str):
+    """Resolve the owning backend only when it is actually needed."""
+    from aeropredict.storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
+def _write_free(source: str, callsign: str, flight_date: str, response: Any) -> int:
+    """Write one schedule response to ``ops`` in the configured backend."""
+    row = {
+        "source": source,
+        "endpoint": f"/flights/{callsign}",
+        "params": json.dumps({"flight_date": flight_date}, sort_keys=True),
+        "response": json.dumps(response, ensure_ascii=False, default=str),
+        "callsign": callsign,
+        "flight_date": flight_date,
+        "fetched_at": datetime.now(UTC).isoformat(),
+    }
+    return _backend("ops").write_raw("ops", [row], _BRONZE_KEYS)
 
 
 def _load_samples(path: str) -> list[dict[str, Any]]:
@@ -35,7 +65,15 @@ def _load_samples(path: str) -> list[dict[str, Any]]:
 
 
 def _has_schedule_in_mongo(callsign: str, flight_date: str) -> bool:
-    """Verifica si ya existe un schedule en MongoDB para este vuelo."""
+    """Verifica si ya existe un schedule para este vuelo."""
+    if _is_free_mode():
+        rows = _backend("ops").query(
+            "ops",
+            {"callsign": callsign, "flight_date": flight_date},
+            ("source",),
+            1,
+        )
+        return bool(rows)
     from pymongo import MongoClient
 
     from aeropredict.opensky.config import get_mongo_uri
@@ -146,18 +184,26 @@ def collect_schedules(
             )
 
             # Bronze
-            write_raw_json(
-                f"schedules_{source_used}",
-                f"/flights/{callsign}",
-                {"flight_date": flight_date},
-                result.get("raw", result),
-                delta_root,
-            )
+            if _is_free_mode():
+                _write_free(
+                    f"schedules_{source_used}", callsign, flight_date, result.get("raw", result)
+                )
+            else:
+                write_raw_json(
+                    f"schedules_{source_used}",
+                    f"/flights/{callsign}",
+                    {"flight_date": flight_date},
+                    result.get("raw", result),
+                    delta_root,
+                )
 
             # Silver (sin el campo raw para no duplicar)
             silver_doc = {k: v for k, v in result.items() if k != "raw"}
             silver_doc["flight_date"] = flight_date
-            write_schedules([silver_doc])
+            if _is_free_mode():
+                _backend("ops").upsert_entity("ops", [silver_doc], _SCHEDULE_KEYS)
+            else:
+                write_schedules([silver_doc])
         else:
             not_found += 1
             logger.info(

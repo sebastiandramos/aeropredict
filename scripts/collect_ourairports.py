@@ -18,10 +18,12 @@ escribe nada para ese dataset y el snapshot bueno previo queda intacto.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import shutil
 import sys
 import tempfile
+from datetime import UTC, datetime
 from typing import Any
 
 from aeropredict.opensky.config import get_delta_root
@@ -39,6 +41,37 @@ logger = logging.getLogger(__name__)
 
 TABLE_AIRPORTS = "ourairports_airports"
 TABLE_RUNWAYS = "ourairports_runways"
+_BRONZE_KEYS = ("source", "endpoint", "params")
+_ENTITY_KEYS = {
+    "airports": ("ident",),
+    "runways": ("airport_ident", "le_ident"),
+}
+
+
+def _is_free_mode() -> bool:
+    from aeropredict.storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str):
+    """Resolve the owning backend only when it is actually needed."""
+    from aeropredict.storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
+def _write_free(table: str, filename: str, params: dict[str, Any], text: str) -> int:
+    """Write one raw dataset snapshot to ``ops`` in the configured backend."""
+    row = {
+        "source": table,
+        "endpoint": ourairports_url(filename),
+        "params": json.dumps(params, sort_keys=True, default=str),
+        "response": text,
+        "fetched_at": datetime.now(UTC).isoformat(),
+    }
+    return _backend("ops").write_raw("ops", [row], _BRONZE_KEYS)
+
 
 # Nombre lógico -> (tabla Delta, nombre del parser, nombre del writer Mongo).
 # Los nombres se resuelven en runtime (_resolve) para que los tests puedan
@@ -171,15 +204,25 @@ def collect_ourairports(
                 continue
             table = _DATASETS[filename][0]
             params: dict[str, Any] = {"dataset": filename}
-            write_raw_snapshot(table, ourairports_url(filename), params, text, delta_root)
-            write_raw_csv(table, ourairports_url(filename), params, text, delta_root)
+            if _is_free_mode():
+                _write_free(table, filename, params, text)
+            else:
+                write_raw_snapshot(table, ourairports_url(filename), params, text, delta_root)
+                write_raw_csv(table, ourairports_url(filename), params, text, delta_root)
             stats["written"] += 1
 
-        # Pass 3: MongoDB (best-effort). Un Mongo caído/inalcanzable registra
-        # un warning y NO falla el run: el Bronze ya está escrito.
+        # Pass 3: entidades normalizadas. En free mode van al backend enrutado
+        # ``ops``; en medallion a MongoDB (best-effort: un Mongo caído no falla
+        # el run porque el Bronze ya está escrito).
         mongo_total = 0
         for filename, records in parsed.items():
             if not records:
+                continue
+            if _is_free_mode():
+                rows = [{**record, "entity": filename} for record in records]
+                mongo_total += _backend("ops").upsert_entity(
+                    "ops", rows, _ENTITY_KEYS[filename]
+                )
                 continue
             mongo_writer = _resolve(_DATASETS[filename][2])
             try:

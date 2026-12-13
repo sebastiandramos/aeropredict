@@ -80,6 +80,241 @@ CHECKPOINT_COLLECTION_EUROCONTROL = "bronze_to_silver_eurocontrol"
 CHECKPOINT_COLLECTION_NOTAM = "bronze_to_silver_notam"
 logger = logging.getLogger("bronze_to_silver")
 
+_FLIGHT_KEYS = ("icao24", "first_seen", "callsign")
+_ENTITY_KEYS = {
+    "weather": ("airport_code", "timestamp"),
+    "aena_infovuelos": ("_id",),
+    "metar": ("icao_id", "obs_time"),
+    "holidays": ("source", "subdivision", "date"),
+    "eurocontrol_pru": ("source_file", "year"),
+    "notam": ("snapshot_at", "layer"),
+}
+
+
+def _is_free_mode() -> bool:
+    from aeropredict.storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str):
+    """Resolve the owning backend only when it is actually needed."""
+    from aeropredict.storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
+def _get_checkpoint_values(collection: str) -> set[str]:
+    if not _is_free_mode():
+        return get_checkpoint_set(collection)
+    value = _backend("checkpoints").get_checkpoint(collection, "dates_done")
+    return set(value) if isinstance(value, list) else set()
+
+
+def _add_checkpoint_value(collection: str, value: str) -> None:
+    if not _is_free_mode():
+        add_to_checkpoint_set(collection, value)
+        return
+    backend = _backend("checkpoints")
+    current = list(_get_checkpoint_values(collection))
+    if value not in current:
+        current.append(value)
+    backend.set_checkpoint(collection, "dates_done", current)
+
+
+def _aena_doc_id(doc: dict[str, Any]) -> str:
+    """Deterministic free-mode key for an AENA flight (Mongo generates one itself)."""
+    parts = (
+        doc.get("snapshot_at_utc"),
+        doc.get("query_airport_iata"),
+        doc.get("query_flight_type"),
+        doc.get("flight_number"),
+        doc.get("scheduled_local"),
+    )
+    return "|".join("" if part is None else str(part) for part in parts)
+
+
+def _write_silver_entity(name: str, docs: list[dict[str, Any]]) -> int:
+    """Write transformed documents to exactly one backend."""
+    if _is_free_mode():
+        if name == "aena_infovuelos":
+            docs = [
+                doc if "_id" in doc else {**doc, "_id": _aena_doc_id(doc)}
+                for doc in docs
+            ]
+        return _backend("ops").upsert_entity("ops", docs, _ENTITY_KEYS[name])
+    if name == "weather":
+        return write_weather(docs)
+    if name == "aena_infovuelos":
+        return write_aena_infovuelos(docs)
+    if name == "metar":
+        return write_metar(docs)
+    if name == "holidays":
+        return write_holidays(docs)
+    if name == "eurocontrol_pru":
+        return write_eurocontrol_pru(docs)
+    if name == "notam":
+        return write_notam(docs)
+    raise ValueError(f"Unknown Silver entity {name!r}")
+
+
+def _flights_from_raw_rows(rows: list[dict[str, Any]]) -> list[Flight]:
+    """Parse raw OpenSky responses held by the routed ``raw`` backend."""
+    all_flights: list[Flight] = []
+    for row in rows:
+        response = row.get("response")
+        if not response:
+            continue
+        try:
+            all_flights.extend(parse_flight_list(json.loads(response)))
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            logger.warning("Error parseando fila raw: %s", exc)
+            _record_free_rejection(
+                "raw",
+                "parse_error",
+                {"response": row.get("response"), "error": str(exc)},
+            )
+
+    seen: set[tuple[str, int | None, str | None]] = set()
+    deduped: list[Flight] = []
+    for flight in all_flights:
+        key = (
+            flight.icao24,
+            int(flight.first_seen.timestamp()) if flight.first_seen else None,
+            flight.callsign,
+        )
+        if key not in seen:
+            seen.add(key)
+            deduped.append(flight)
+    return deduped
+
+
+_RAW_PAYLOAD_MARKERS = ("endpoint", "params", "response")
+
+
+def _rejection_payload(payload: Any) -> str:
+    """Stable JSON representation used as part of the rejection unique key."""
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _record_free_rejection(source: str, reason: str, payload: Any) -> None:
+    """Persist an invalid row in the Turso-owned ``ingest_rejections`` table."""
+    if not _is_free_mode():
+        return
+    _backend("ops").upsert_entity(
+        "ingest_rejections",
+        [{
+            "source": source,
+            "reason": reason,
+            "payload": _rejection_payload(payload),
+        }],
+        ("source", "reason", "payload"),
+    )
+
+
+def _free_ops_rows(source: str) -> list[dict[str, Any]]:
+    """Read raw collector payloads from ``ops`` instead of Delta.
+
+    Collectors and transformed entities share the ``ops`` table and can both
+    carry a ``source`` value. The raw-payload markers distinguish them.
+    """
+    rows = _backend("ops").query("ops", {"source": source}, (), 100000)
+    selected: list[dict[str, Any]] = []
+    for row in rows:
+        if not all(row.get(marker) is not None for marker in _RAW_PAYLOAD_MARKERS):
+            continue
+        item = dict(row)
+        raw_fetched_at = item.get("fetched_at")
+        if isinstance(raw_fetched_at, datetime):
+            fetched_at = raw_fetched_at
+        elif isinstance(raw_fetched_at, str):
+            try:
+                fetched_at = datetime.fromisoformat(raw_fetched_at.replace("Z", "+00:00"))
+            except ValueError:
+                _record_free_rejection(source, "invalid_fetched_at", row)
+                continue
+        else:
+            _record_free_rejection(source, "invalid_fetched_at", row)
+            continue
+        if fetched_at.tzinfo is None:
+            fetched_at = fetched_at.replace(tzinfo=UTC)
+        item["fetched_at"] = fetched_at
+        selected.append(item)
+    logger.info("ops %s: %d filas crudas", source, len(selected))
+    return selected
+
+
+def _nager_rows_to_csv(raw: list[Any]) -> str:
+    """Rebuild the Nager CSV shape expected by ``_build_nager_docs``."""
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow([
+        "date", "localName", "name", "countryCode", "global", "counties", "types",
+    ])
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        counties = item.get("counties") or []
+        types = item.get("types") or []
+        writer.writerow([
+            item.get("date", ""),
+            item.get("localName", ""),
+            item.get("name", ""),
+            item.get("countryCode", "ES"),
+            "true" if str(item.get("global", "")).lower() == "true" else "false",
+            "|".join(str(value) for value in counties) if isinstance(counties, list) else counties,
+            "|".join(str(value) for value in types) if isinstance(types, list) else types,
+        ])
+    return buffer.getvalue()
+
+
+def _free_response_text(row: dict[str, Any], source: str) -> str | None:
+    """Normalize a collector JSON response into the text builders expect."""
+    response = row.get("response")
+    if not isinstance(response, str):
+        return None
+    try:
+        decoded = json.loads(response)
+    except (TypeError, json.JSONDecodeError):
+        return response
+    if isinstance(decoded, str):
+        return decoded
+    if source == "holidays_nager_date" and isinstance(decoded, list):
+        return _nager_rows_to_csv(decoded)
+    return json.dumps(decoded, ensure_ascii=False, default=str)
+
+
+def _free_rows_for_builders(source: str) -> list[dict[str, Any]]:
+    """Read raw rows from ``ops`` and normalize ``response`` for the builders."""
+    rows: list[dict[str, Any]] = []
+    for row in _free_ops_rows(source):
+        item = dict(row)
+        item["response"] = _free_response_text(row, source)
+        rows.append(item)
+    return rows
+
+
+def _free_flight_doc(flight: Flight) -> dict[str, Any]:
+    """Build a Silver flight doc with an ISO ``flight_date`` for free mode."""
+    doc = _flight_to_doc(flight)
+    value = doc.get("flight_date")
+    if isinstance(value, datetime):
+        doc["flight_date"] = value.date().isoformat()
+    elif isinstance(value, date_type):
+        doc["flight_date"] = value.isoformat()
+    elif isinstance(value, str) and value:
+        doc["flight_date"] = value[:10]
+    return doc
+
+
+def _raw_flight_dates() -> list[date_type]:
+    rows = _backend("raw").query("raw", {}, ("ingestion_date",), 100000)
+    return sorted({
+        date_type.fromisoformat(str(row["ingestion_date"])[:10])
+        for row in rows
+        if row.get("ingestion_date")
+    })
+
 
 def _build_weather_docs(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Construye documentos meteorológicos para MongoDB a partir de un payload Bronze.
@@ -219,7 +454,11 @@ def _build_metar_docs(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "flt_cat": csv_row.get("fltCat", ""),
                     "clouds_base": _coerce_int(csv_row.get("clouds_base")),
                 })
-        except (csv.Error, TypeError, ValueError):
+        except (csv.Error, TypeError, ValueError) as exc:
+            logger.warning("METAR: fila no parseable: %s", exc)
+            _record_free_rejection(
+                "metar_awc", "parse_error", {"response": response, "error": str(exc)}
+            )
             continue
     return docs
 
@@ -250,7 +489,13 @@ def _build_nager_docs(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "source": "nager_date",
                     "subdivision": "",
                 })
-        except (csv.Error, TypeError, ValueError):
+        except (csv.Error, TypeError, ValueError) as exc:
+            logger.warning("Nager.Date: fila no parseable: %s", exc)
+            _record_free_rejection(
+                "holidays_nager_date",
+                "parse_error",
+                {"response": response, "error": str(exc)},
+            )
             continue
     return docs
 
@@ -268,7 +513,13 @@ def _build_python_holidays_docs(rows: list[dict[str, Any]]) -> list[dict[str, An
             continue
         try:
             payload = json.loads(response)
-        except (TypeError, json.JSONDecodeError):
+        except (TypeError, json.JSONDecodeError) as exc:
+            logger.warning("python-holidays: payload no parseable: %s", exc)
+            _record_free_rejection(
+                "holidays_python",
+                "parse_error",
+                {"response": response, "error": str(exc)},
+            )
             continue
         raw = payload.get("raw", {}) if isinstance(payload, dict) else {}
         if not isinstance(raw, dict):
@@ -322,7 +573,13 @@ def _build_eurocontrol_docs(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 doc["source_file"] = filename
                 doc["year"] = int(year)
                 docs.append(doc)
-        except (csv.Error, TypeError, ValueError):
+        except (csv.Error, TypeError, ValueError) as exc:
+            logger.warning("EUROCONTROL: fila no parseable: %s", exc)
+            _record_free_rejection(
+                "eurocontrol_pru",
+                "parse_error",
+                {"response": response, "error": str(exc)},
+            )
             continue
     return docs
 
@@ -341,7 +598,13 @@ def _build_notam_docs(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         try:
             payload = json.loads(response)
-        except (TypeError, json.JSONDecodeError):
+        except (TypeError, json.JSONDecodeError) as exc:
+            logger.warning("NOTAM: payload no parseable: %s", exc)
+            _record_free_rejection(
+                "notam_enaire",
+                "parse_error",
+                {"response": response, "error": str(exc)},
+            )
             continue
         if not isinstance(payload, dict):
             continue
@@ -486,6 +749,49 @@ def _read_bronze_flights(
     return deduped
 
 
+def _row_matches_date(row: dict[str, Any], target_date: date_type) -> bool:
+    """Prefer the collector ``flight_date``; fall back to ``fetched_at``."""
+    raw_date = row.get("flight_date")
+    if raw_date:
+        return str(raw_date)[:10] == target_date.isoformat()
+    fetched_at = row.get("fetched_at")
+    if isinstance(fetched_at, datetime):
+        return fetched_at.date() == target_date
+    return isinstance(fetched_at, str) and fetched_at[:10] == target_date.isoformat()
+
+
+def _weather_docs_from_rows(
+    rows: list[dict[str, Any]], target_date: date_type | None = None
+) -> list[dict[str, Any]]:
+    """Build weather docs from raw payload rows (Delta rows or ``ops`` rows)."""
+    selected = rows if target_date is None else [
+        row for row in rows if _row_matches_date(row, target_date)
+    ]
+    weather_docs: list[dict[str, Any]] = []
+    for row in selected:
+        response = row.get("response")
+        if not response:
+            continue
+        try:
+            payload = json.loads(response)
+        except (TypeError, json.JSONDecodeError) as exc:
+            logger.warning("Weather: payload no parseable: %s", exc)
+            _record_free_rejection(
+                "weather_openmeteo",
+                "parse_error",
+                {"response": response, "error": str(exc)},
+            )
+            continue
+        if not isinstance(payload, dict):
+            _record_free_rejection(
+                "weather_openmeteo", "parse_error", {"response": response}
+            )
+            continue
+        weather_docs.extend(_build_weather_docs(payload))
+    logger.info("Bronze weather: %d filas → %d docs weather", len(selected), len(weather_docs))
+    return weather_docs
+
+
 def _read_bronze_weather(
     delta_root: str, target_date: date_type | None = None
 ) -> list[dict[str, Any]]:
@@ -493,8 +799,12 @@ def _read_bronze_weather(
 
     Cada fila de Bronze contiene un payload crudo de Open-Meteo. Esta función
     deserializa el JSON, extrae la sección ``hourly`` y construye los documentos
-    que se insertarán en la colección ``weather``.
+    que se insertarán en la colección ``weather``. En modo free las filas crudas
+    se leen de ``ops`` y Delta no se consulta.
     """
+    if _is_free_mode():
+        return _weather_docs_from_rows(_free_ops_rows("weather_openmeteo"), target_date)
+
     from deltalake import DeltaTable
 
     table_uri = _build_table_uri(delta_root, "bronze", "weather_openmeteo")
@@ -527,20 +837,7 @@ def _read_bronze_weather(
         mask = pc.equal(fetched_dates, pa.scalar(target_date, type=pa.date32()))
         table = table.filter(mask)
 
-    rows = table.to_pylist()
-    weather_docs: list[dict[str, Any]] = []
-    for row in rows:
-        response = row.get("response")
-        if not response:
-            continue
-        try:
-            payload = json.loads(response)
-        except (TypeError, json.JSONDecodeError):
-            continue
-        weather_docs.extend(_build_weather_docs(payload))
-
-    logger.info("Bronze weather: %d filas → %d docs weather", len(rows), len(weather_docs))
-    return weather_docs
+    return _weather_docs_from_rows(table.to_pylist())
 
 
 def _get_aena_bronze_hours(
@@ -560,6 +857,17 @@ def _get_aena_bronze_hours(
         override = date_type.fromisoformat(date_override)
     else:
         override = date_override
+
+    if _is_free_mode():
+        hours = sorted({
+            row["fetched_at"].replace(minute=0, second=0, microsecond=0)
+            for row in _free_ops_rows("aena_infovuelos")
+        })
+        if override is not None:
+            return [hour for hour in hours if hour.date() == override]
+        now = datetime.now(UTC)
+        window_start = now - timedelta(days=window_days)
+        return [hour for hour in hours if window_start <= hour <= now]
 
     from deltalake import DeltaTable
 
@@ -606,6 +914,68 @@ def _get_aena_bronze_hours(
     return [h for h in hour_list if window_start <= h <= now]
 
 
+def _aena_docs_from_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize AENA rows already filtered to one hour."""
+    aena_docs: list[dict[str, Any]] = []
+    parse_errors = 0
+
+    for row in rows:
+        raw_params = row.get("params")
+        raw_response = row.get("response")
+        snapshot_at = row.get("fetched_at")
+        if not raw_params or not raw_response:
+            continue
+        try:
+            params = json.loads(raw_params)
+            flights_list = json.loads(raw_response)
+        except (TypeError, json.JSONDecodeError) as exc:
+            parse_errors += 1
+            logger.warning("AENA: payload no parseable: %s", exc)
+            _record_free_rejection(
+                "aena_infovuelos",
+                "parse_error",
+                {
+                    "params": raw_params,
+                    "response": raw_response,
+                    "error": str(exc),
+                },
+            )
+            continue
+        if not isinstance(params, dict):
+            parse_errors += 1
+            continue
+        if not isinstance(flights_list, list):
+            parse_errors += 1
+            continue
+
+        airport_iata = params.get("airport", "")
+        flight_type_code = params.get("flightType", "")
+
+        for raw_flight in flights_list:
+            try:
+                doc = AenaInfovuelosAdapter.normalize_flight(
+                    raw_flight, airport_iata, flight_type_code, snapshot_at,
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                parse_errors += 1
+                _record_free_rejection(
+                    "aena_infovuelos", "parse_error", {"flight": raw_flight, "error": str(exc)}
+                )
+                continue
+            doc["icao24_airport"] = get_icao_for_iata(
+                doc.get("aena_airport_iata", ""),
+            )
+            aena_docs.append(doc)
+
+    if parse_errors:
+        logger.warning("AENA infovuelos: %d errores de parseo", parse_errors)
+    logger.info(
+        "Bronze AENA: %d filas → %d docs infovuelos",
+        len(rows), len(aena_docs),
+    )
+    return aena_docs
+
+
 def _read_bronze_aena_infovuelos(
     delta_root: str,
     hour: datetime,
@@ -618,6 +988,13 @@ def _read_bronze_aena_infovuelos(
     y enriquece con el código ICAO del aeropuerto. Solo se procesan las filas
     cuya ``fetched_at`` cae en la hora UTC indicada.
     """
+    if _is_free_mode():
+        hour_rows = [
+            row for row in _free_ops_rows("aena_infovuelos")
+            if hour <= row["fetched_at"] < hour + timedelta(hours=1)
+        ]
+        return _aena_docs_from_rows(hour_rows)
+
     from deltalake import DeltaTable
 
     table_uri = _build_table_uri(delta_root, "bronze", "aena_infovuelos")
@@ -645,50 +1022,7 @@ def _read_bronze_aena_infovuelos(
         hour_scalar,
     )
     table = table.filter(mask)
-
-    rows = table.to_pylist()
-    aena_docs: list[dict[str, Any]] = []
-    parse_errors = 0
-
-    for row in rows:
-        raw_params = row.get("params")
-        raw_response = row.get("response")
-        snapshot_at = row.get("fetched_at")
-        if not raw_params or not raw_response:
-            continue
-        try:
-            params = json.loads(raw_params)
-            flights_list = json.loads(raw_response)
-        except (TypeError, json.JSONDecodeError):
-            parse_errors += 1
-            continue
-
-        airport_iata = params.get("airport", "")
-        flight_type_code = params.get("flightType", "")
-
-        if not isinstance(flights_list, list):
-            continue
-
-        for raw_flight in flights_list:
-            try:
-                doc = AenaInfovuelosAdapter.normalize_flight(
-                    raw_flight, airport_iata, flight_type_code, snapshot_at,
-                )
-            except (KeyError, TypeError, ValueError):
-                parse_errors += 1
-                continue
-            doc["icao24_airport"] = get_icao_for_iata(
-                doc.get("aena_airport_iata", ""),
-            )
-            aena_docs.append(doc)
-
-    if parse_errors:
-        logger.warning("AENA infovuelos: %d errores de parseo", parse_errors)
-    logger.info(
-        "Bronze AENA: %d filas → %d docs infovuelos",
-        len(rows), len(aena_docs),
-    )
-    return aena_docs
+    return _aena_docs_from_rows(table.to_pylist())
 
 
 def _read_bronze_table(delta_root: str, table_name: str) -> list[dict[str, Any]]:
@@ -696,8 +1030,11 @@ def _read_bronze_table(delta_root: str, table_name: str) -> list[dict[str, Any]]
 
     Usa las mismas opciones de storage que el resto de lecturas del script;
     si la tabla no existe devuelve una lista vacía (los collectores pueden no
-    haber corrido aún).
+    haber corrido aún). En modo free se leen las filas crudas desde ``ops``.
     """
+    if _is_free_mode():
+        return _free_rows_for_builders(table_name)
+
     from deltalake import DeltaTable
 
     table_uri = _build_table_uri(delta_root, "bronze", table_name)
@@ -760,8 +1097,8 @@ def _process_aena_hours(
             if dry_run:
                 logger.info("hour=%s rows=%d (dry-run)", hour_key, len(docs))
                 continue
-            write_aena_infovuelos(docs)
-            add_to_checkpoint_set(CHECKPOINT_COLLECTION_AENA, hour_key)
+            _write_silver_entity("aena_infovuelos", docs)
+            _add_checkpoint_value(CHECKPOINT_COLLECTION_AENA, hour_key)
         except Exception as exc:
             failures += 1
             logger.error("Error procesando hora AENA %s: %s", hour_key, exc)
@@ -791,7 +1128,7 @@ def _process_metar_rows(
             continue
         by_hour.setdefault(hour_key, []).append(row)
 
-    checkpointed = get_checkpoint_set(CHECKPOINT_COLLECTION_METAR)
+    checkpointed = _get_checkpoint_values(CHECKPOINT_COLLECTION_METAR)
     failures = 0
     for hour_key in sorted(by_hour):
         if hour_key in checkpointed:
@@ -805,8 +1142,8 @@ def _process_metar_rows(
                     hour_key, len(hour_rows), len(docs),
                 )
                 continue
-            write_metar(docs)
-            add_to_checkpoint_set(CHECKPOINT_COLLECTION_METAR, hour_key)
+            _write_silver_entity("metar", docs)
+            _add_checkpoint_value(CHECKPOINT_COLLECTION_METAR, hour_key)
         except Exception as exc:
             failures += 1
             logger.error("Error procesando hora METAR %s: %s", hour_key, exc)
@@ -838,7 +1175,7 @@ def _process_holidays_rows(
             continue
         by_year.setdefault(f"{source}_{year}", []).append(row)
 
-    checkpointed = get_checkpoint_set(CHECKPOINT_COLLECTION_HOLIDAYS)
+    checkpointed = _get_checkpoint_values(CHECKPOINT_COLLECTION_HOLIDAYS)
     failures = 0
     for key in sorted(by_year):
         if key in checkpointed:
@@ -852,8 +1189,8 @@ def _process_holidays_rows(
                     key, len(group_rows), len(docs),
                 )
                 continue
-            write_holidays(docs)
-            add_to_checkpoint_set(CHECKPOINT_COLLECTION_HOLIDAYS, key)
+            _write_silver_entity("holidays", docs)
+            _add_checkpoint_value(CHECKPOINT_COLLECTION_HOLIDAYS, key)
         except Exception as exc:
             failures += 1
             logger.error("Error procesando festivos %s: %s", key, exc)
@@ -884,7 +1221,7 @@ def _process_eurocontrol_rows(
             continue
         by_key.setdefault(f"{filename}_{year}", []).append(row)
 
-    checkpointed = get_checkpoint_set(CHECKPOINT_COLLECTION_EUROCONTROL)
+    checkpointed = _get_checkpoint_values(CHECKPOINT_COLLECTION_EUROCONTROL)
     failures = 0
     for key in sorted(by_key):
         if key in checkpointed:
@@ -898,8 +1235,8 @@ def _process_eurocontrol_rows(
                     key, len(group_rows), len(docs),
                 )
                 continue
-            write_eurocontrol_pru(docs)
-            add_to_checkpoint_set(CHECKPOINT_COLLECTION_EUROCONTROL, key)
+            _write_silver_entity("eurocontrol_pru", docs)
+            _add_checkpoint_value(CHECKPOINT_COLLECTION_EUROCONTROL, key)
         except Exception as exc:
             failures += 1
             logger.error("Error procesando EUROCONTROL %s: %s", key, exc)
@@ -928,7 +1265,7 @@ def _process_notam_rows(
             continue
         by_snapshot.setdefault(str(snapshot_at), []).append(row)
 
-    checkpointed = get_checkpoint_set(CHECKPOINT_COLLECTION_NOTAM)
+    checkpointed = _get_checkpoint_values(CHECKPOINT_COLLECTION_NOTAM)
     failures = 0
     for key in sorted(by_snapshot):
         if key in checkpointed:
@@ -942,8 +1279,8 @@ def _process_notam_rows(
                     key, len(snapshot_rows), len(docs),
                 )
                 continue
-            write_notam(docs)
-            add_to_checkpoint_set(CHECKPOINT_COLLECTION_NOTAM, key)
+            _write_silver_entity("notam", docs)
+            _add_checkpoint_value(CHECKPOINT_COLLECTION_NOTAM, key)
         except Exception as exc:
             failures += 1
             logger.error("Error procesando NOTAM %s: %s", key, exc)
@@ -960,6 +1297,10 @@ def main(argv: list[str] | None = None) -> int:
     logger.info("Delta root: %s", delta_root)
     logger.info("=" * 60)
 
+    free = _is_free_mode()
+    raw_backend = _backend("raw") if free else None
+    ops_backend = _backend("ops") if free else None
+
     exit_code = 0
 
     # Determinar fechas a procesar (OpenSky)
@@ -968,7 +1309,7 @@ def main(argv: list[str] | None = None) -> int:
         target_date = date_type.fromisoformat(args.date)
         logger.info("Fecha específica: %s", target_date)
     else:
-        dates = _get_bronze_dates(delta_root)
+        dates = _raw_flight_dates() if free else _get_bronze_dates(delta_root)
         if not dates:
             logger.warning("No hay datos en Bronze para procesar")
         else:
@@ -980,12 +1321,18 @@ def main(argv: list[str] | None = None) -> int:
     # Ruta OpenSky + weather (sin cambios de comportamiento)
     if target_date is not None:
         # Checkpoint: saltar si la fecha ya fue procesada a Silver
-        processed_dates = get_checkpoint_set(CHECKPOINT_COLLECTION)
+        processed_dates = _get_checkpoint_values(CHECKPOINT_COLLECTION)
         if str(target_date) in processed_dates:
             logger.info("%s ya procesado a Silver (checkpoint), saltando", target_date)
         else:
-            # Leer y parsear vuelos
-            flights = _read_bronze_flights(delta_root, target_date, dry_run=args.dry_run)
+            # Leer y parsear vuelos desde el backend propietario de ``raw``.
+            if free and raw_backend is not None:
+                raw_rows = raw_backend.query(
+                    "raw", {"ingestion_date": str(target_date)}, ("response",), 100000
+                )
+                flights = _flights_from_raw_rows(raw_rows)
+            else:
+                flights = _read_bronze_flights(delta_root, target_date, dry_run=args.dry_run)
 
             # Leer y parsear weather
             weather_docs = _read_bronze_weather(delta_root, target_date)
@@ -994,7 +1341,9 @@ def main(argv: list[str] | None = None) -> int:
             # rechaza documentos que violan el contrato Silver y, en weather,
             # propaga la normalización de pydantic (uppercase, UTC).
             if flights:
-                flight_docs = [_flight_to_doc(f) for f in flights]
+                flight_docs = [
+                    _free_flight_doc(f) if free else _flight_to_doc(f) for f in flights
+                ]
                 _valid_flights, invalid_flights = validate_flights(flight_docs)
                 if invalid_flights:
                     logger.warning(
@@ -1003,11 +1352,15 @@ def main(argv: list[str] | None = None) -> int:
                         100.0 * len(invalid_flights) / len(flight_docs),
                     )
                     rejected = {id(iv["row"]) for iv in invalid_flights}
-                    flights = [
-                        f
+                    for invalid in invalid_flights:
+                        _record_free_rejection("flights", "invalid_flight", invalid["row"])
+                    kept = [
+                        (f, d)
                         for f, d in zip(flights, flight_docs, strict=True)
                         if id(d) not in rejected
                     ]
+                    flights = [f for f, _ in kept]
+                    flight_docs = [d for _, d in kept]
             if weather_docs:
                 valid_weather, invalid_weather = validate_weather(weather_docs)
                 if invalid_weather:
@@ -1016,6 +1369,8 @@ def main(argv: list[str] | None = None) -> int:
                         len(invalid_weather),
                         100.0 * len(invalid_weather) / len(weather_docs),
                     )
+                    for invalid in invalid_weather:
+                        _record_free_rejection("weather", "invalid_weather", invalid["row"])
                 weather_docs = [m.model_dump() for m in valid_weather]
 
             if args.dry_run:
@@ -1028,12 +1383,22 @@ def main(argv: list[str] | None = None) -> int:
                 # Escribir a Silver (MongoDB)
                 try:
                     if flights:
-                        n_flights = write_flights_silver(flights)
+                        if free and ops_backend is not None:
+                            n_flights = ops_backend.upsert_entity(
+                                "ops", flight_docs, _FLIGHT_KEYS
+                            )
+                        else:
+                            n_flights = write_flights_silver(flights)
                         logger.info("Silver (MongoDB): %d vuelos insertados", n_flights)
                     if weather_docs:
-                        n_weather = write_weather(weather_docs)
+                        if free and ops_backend is not None:
+                            n_weather = ops_backend.upsert_entity(
+                                "ops", weather_docs, _ENTITY_KEYS["weather"]
+                            )
+                        else:
+                            n_weather = write_weather(weather_docs)
                         logger.info("Silver (MongoDB): %d weather docs insertados", n_weather)
-                    add_to_checkpoint_set(CHECKPOINT_COLLECTION, str(target_date))
+                    _add_checkpoint_value(CHECKPOINT_COLLECTION, str(target_date))
 
                     logger.info("=" * 60)
                     logger.info(
@@ -1051,7 +1416,7 @@ def main(argv: list[str] | None = None) -> int:
         window_days=args.aena_window_days,
         date_override=args.date,
     )
-    checkpointed_hours = get_checkpoint_set(CHECKPOINT_COLLECTION_AENA)
+    checkpointed_hours = _get_checkpoint_values(CHECKPOINT_COLLECTION_AENA)
     pending = [
         h for h in pending_hours
         if h.strftime("%Y-%m-%dT%H:00") not in checkpointed_hours

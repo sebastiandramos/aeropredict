@@ -8,8 +8,9 @@ de temperatura, precipitación, viento, visibilidad, etc.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from pymongo import MongoClient
@@ -21,6 +22,62 @@ from aeropredict.sources.openmeteo import OpenMeteoAdapter
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
+
+_TABLE_NAME = "weather_openmeteo"
+_BRONZE_KEYS = ("source", "airport_code", "flight_date")
+
+
+def _is_free_mode() -> bool:
+    from aeropredict.storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str):
+    """Resolve the owning backend only when it is actually needed."""
+    from aeropredict.storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
+def _write_free(icao: str, start: str, data: dict[str, Any]) -> int:
+    """Write one weather payload to ``ops`` in the configured backend."""
+    params = {"latitude": data["latitude"], "longitude": data["longitude"]}
+    row = {
+        "source": _TABLE_NAME,
+        "endpoint": "/v1/archive",
+        "params": json.dumps(params, sort_keys=True, default=str),
+        "response": json.dumps(data, ensure_ascii=False, default=str),
+        "airport_code": icao,
+        "flight_date": start,
+        "fetched_at": datetime.now(UTC).isoformat(),
+    }
+    return _backend("ops").write_raw("ops", [row], _BRONZE_KEYS)
+
+
+def _free_airport_date_ranges(airport: str | None) -> list[tuple[str, str, str]]:
+    """Derive (icao, min, max) from ``ops`` flight rows in the routed backend."""
+    rows = _backend("ops").query(
+        "ops",
+        {},
+        ("est_departure_airport", "est_arrival_airport", "flight_date"),
+        100000,
+    )
+    ranges: dict[str, tuple[str, str]] = {}
+    for row in rows:
+        flight_date = str(row.get("flight_date") or "")[:10]
+        if not flight_date:
+            continue
+        for field in ("est_departure_airport", "est_arrival_airport"):
+            icao = row.get(field)
+            if not icao or icao not in AIRPORT_COORDS:
+                continue
+            if airport and icao != airport:
+                continue
+            icao = str(icao)
+            old_min, old_max = ranges.get(icao, (flight_date, flight_date))
+            ranges[icao] = (min(old_min, flight_date), max(old_max, flight_date))
+    return sorted((icao, mn, mx) for icao, (mn, mx) in ranges.items())
 
 
 def _get_airport_date_ranges(
@@ -34,6 +91,9 @@ def _get_airport_date_ranges(
     Returns:
         Lista de tuplas (icao, start_date, end_date).
     """
+    if _is_free_mode():
+        return _free_airport_date_ranges(airport)
+
     client = MongoClient(get_mongo_uri())
     db = client.get_database()
     flights = db["flights"]
@@ -89,6 +149,14 @@ def _get_airport_date_ranges(
 
 def _has_weather(airport: str, date: str) -> bool:
     """Verifica si ya hay weather para aeropuerto+fecha."""
+    if _is_free_mode():
+        rows = _backend("ops").query(
+            "ops",
+            {"airport_code": airport, "flight_date": date},
+            ("source",),
+            1,
+        )
+        return bool(rows)
     client = MongoClient(get_mongo_uri())
     db = client.get_database()
     exists = db["weather"].find_one({
@@ -174,13 +242,16 @@ def collect_weather(
             # airport_code para construir los documentos hora a hora; escribir
             # solo data["raw"] (payload crudo de Open-Meteo) rompía la promoción
             # a Silver (colección weather siempre vacía).
-            write_raw_json(
-                "weather_openmeteo",
-                "/v1/archive",
-                {"latitude": data["latitude"], "longitude": data["longitude"]},
-                data,
-                delta_root,
-            )
+            if _is_free_mode():
+                _write_free(icao, start, data)
+            else:
+                write_raw_json(
+                    "weather_openmeteo",
+                    "/v1/archive",
+                    {"latitude": data["latitude"], "longitude": data["longitude"]},
+                    data,
+                    delta_root,
+                )
 
             logger.info("  %s %s→%s: datos guardados en Bronze", icao, start, end)
             weather_written += 1

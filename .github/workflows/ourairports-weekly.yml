@@ -18,6 +18,9 @@ concurrency:
 
 env:
   OPENSKY_DELTA_ROOT: s3://aeropredict-landing-zone
+  # En free el snapshot va a Turso (ops) y no recrea colecciones pesadas en
+  # Atlas M0.
+  DATA_BACKEND: free
 
 jobs:
   ourairports:

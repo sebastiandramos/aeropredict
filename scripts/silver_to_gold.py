@@ -58,6 +58,167 @@ _FIELD_MAP: dict[str, str] = {
     "arrival_airport_candidates_count": "arrival_airport_candidates_count",
 }
 
+
+def _is_free_mode() -> bool:
+    from aeropredict.storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str):
+    """Resolve the owning backend only when it is actually needed."""
+    from aeropredict.storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
+def _free_gold_dates() -> set[date_type]:
+    value = _backend("checkpoints").get_checkpoint(CHECKPOINT_COLLECTION, "dates_done")
+    if not isinstance(value, list):
+        return set()
+    dates: set[date_type] = set()
+    for item in value:
+        try:
+            dates.add(date_type.fromisoformat(str(item)[:10]))
+        except ValueError:
+            continue
+    return dates
+
+
+def _mark_free_gold_date(target_date: date_type) -> None:
+    dates = sorted(_free_gold_dates() | {target_date})
+    _backend("checkpoints").set_checkpoint(
+        CHECKPOINT_COLLECTION, "dates_done", [d.isoformat() for d in dates]
+    )
+
+
+_COLLECTOR_MARKERS = ("source", "endpoint", "params", "response")
+_FLIGHT_IDENTITY_FIELDS = ("first_seen", "callsign", "flight_date")
+
+
+def _free_flight_date(value: Any) -> str | None:
+    """Normalize a stored date to ``YYYY-MM-DD``; return None when unusable."""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date_type):
+        return value.isoformat()
+    if isinstance(value, str):
+        try:
+            return date_type.fromisoformat(value.strip()[:10]).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def _free_rows_for_date(
+    ops: Any, target_date: date_type, explicit_date: bool
+) -> list[dict[str, Any]]:
+    """Select genuine flight rows for ``target_date`` in one deterministic pass.
+
+    Collector payloads and transformed entities share the ``ops`` table; neither
+    is a flight. Rows without a usable date are discarded instead of collapsing
+    into a phantom ``(None, None, None, "None")`` key. An exact query is never
+    used as an entry point: stored dates can be ``YYYY-MM-DD``, datetime objects
+    or ISO strings, and all of them must be visible in the same pass.
+    """
+    page_limit = 100000
+    if hasattr(ops, "iterate"):
+        rows = ops.iterate("ops", {}, page_limit)
+    else:
+        rows = ops.query("ops", {}, (), page_limit)
+
+    wanted = target_date.isoformat()
+    selected: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for row in rows:
+        if any(row.get(marker) is not None for marker in _COLLECTOR_MARKERS):
+            continue
+        if not row.get("icao24") or not any(
+            row.get(field) for field in _FLIGHT_IDENTITY_FIELDS
+        ):
+            continue
+        normalized = _free_flight_date(row.get("flight_date"))
+        if normalized is None and explicit_date:
+            # Historical Silver docs have no flight_date; their UTC first_seen
+            # still provides a usable day when a date was requested explicitly.
+            normalized = _free_flight_date(row.get("first_seen"))
+        if normalized != wanted:
+            continue
+        key = (row.get("icao24"), row.get("first_seen"), row.get("callsign"), normalized)
+        if key in seen:
+            continue
+        seen.add(key)
+        selected.append(row)
+    return selected
+
+
+def _write_free_aggregates(rows: list[dict[str, Any]], target_date: date_type) -> int:
+    """Write only the in-memory aggregate to ``derived`` (no source-row copy)."""
+    aggregates = [{"day": target_date.isoformat(), "total": len(rows)}]
+    return _backend("derived").write_aggregate("derived", aggregates, ("day",))
+
+
+def build_daily_aggregates(
+    target_date: date_type, *, explicit_date: bool = False
+) -> int:
+    """Transform one day of ``ops`` rows into a single ``derived`` aggregate.
+
+    The source rows are read transiently with the routed input backend; only the
+    aggregate computed in memory is persisted. ``write_raw``/``upsert_entity``
+    are never called on the source group during this transformation.
+    """
+    rows = _free_rows_for_date(_backend("ops"), target_date, explicit_date)
+    logger.info("--- Fecha %s: %d docs en Silver (ops) ---", target_date, len(rows))
+    if not rows:
+        return 0
+    return _write_free_aggregates(rows, target_date)
+
+
+def _main_free(args: argparse.Namespace) -> int:
+    ops = _backend("ops")
+    if args.date:
+        pending_dates = [date_type.fromisoformat(args.date)]
+    else:
+        source_dates: set[date_type] = set()
+        for row in ops.query("ops", {}, ("flight_date",), 100000):
+            value = row.get("flight_date")
+            if value is None:
+                continue
+            if isinstance(value, datetime):
+                value = value.date()
+            try:
+                parsed = (
+                    value
+                    if isinstance(value, date_type)
+                    else date_type.fromisoformat(str(value)[:10])
+                )
+                source_dates.add(parsed)
+            except ValueError:
+                continue
+        pending_dates = sorted(source_dates - _free_gold_dates())
+
+    if not pending_dates:
+        logger.info("No hay fechas pendientes en Silver para procesar")
+        return 0
+
+    total_flights = 0
+    for target_date in pending_dates:
+        if args.dry_run:
+            rows = _free_rows_for_date(ops, target_date, explicit_date=bool(args.date))
+            logger.info("--- Fecha %s: %d docs en Silver (ops) ---", target_date, len(rows))
+            total_flights += len(rows)
+            continue
+        if build_daily_aggregates(target_date, explicit_date=bool(args.date)):
+            total_flights += 1
+            _mark_free_gold_date(target_date)
+
+    logger.info(
+        "SILVER→GOLD COMPLETADO (free): %d fechas, %d vuelos",
+        len(pending_dates), total_flights,
+    )
+    return 0
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Script 3/5: Procesa Silver (MongoDB) → Gold (PostgreSQL)",
@@ -113,6 +274,10 @@ def main(argv: list[str] | None = None) -> int:
     logger.info("=" * 60)
     logger.info("Script 3/5: Silver → Gold (flights)")
     logger.info("=" * 60)
+
+    if _is_free_mode():
+        logger.info("Storage: free")
+        return _main_free(args)
 
     # Early exit: --dry-run + --date no requiere conexión a BD
     if args.dry_run and args.date:

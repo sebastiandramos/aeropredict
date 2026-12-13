@@ -117,6 +117,22 @@ def _set_subscriptions(monkeypatch, subs: list[dict[str, Any]]) -> None:
     )
 
 
+def test_free_subscriptions_use_factory_subscriptions_group(module, monkeypatch):
+    """En free mode el lector usa el grupo canónico ``subscriptions``."""
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    calls: list[tuple] = []
+
+    class Sink:
+        def query(self, group, filters, columns, limit):
+            calls.append((group, filters, columns, limit))
+            return [{"user_id": "u1", "flight_key": "IB123"}]
+
+    monkeypatch.setattr(module, "_backend", lambda group: calls.append(group) or Sink())
+
+    assert module._free_subscriptions() == [{"user_id": "u1", "flight_key": "IB123"}]
+    assert calls == ["subscriptions", ("subscriptions", {}, (), 100000)]
+
+
 # ===================================================================
 # Happy path
 # ===================================================================

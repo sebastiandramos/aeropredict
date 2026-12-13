@@ -14,6 +14,7 @@ terminan con exit 1.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 from datetime import UTC, datetime
@@ -35,6 +36,32 @@ LAYERS = (0, 1)
 
 # Params de la escritura en Bronze (identifican el snapshot del run).
 SNAPSHOT_PARAMS = {"layers": "0,1"}
+_BRONZE_KEYS = ("source", "endpoint", "params")
+
+
+def _is_free_mode() -> bool:
+    from aeropredict.storage_config import get_storage_mode
+
+    return get_storage_mode() == "free"
+
+
+def _backend(group: str):
+    """Resolve the owning backend only when it is actually needed."""
+    from aeropredict.storage_factory import get_storage_backend
+
+    return get_storage_backend(group)
+
+
+def _write_free(snapshot: dict[str, Any]) -> int:
+    """Write the NOTAM daily snapshot to ``ops`` in the configured backend."""
+    row = {
+        "source": TABLE_NAME,
+        "endpoint": NOTAM_FEATURE_SERVER_URL,
+        "params": json.dumps(SNAPSHOT_PARAMS, sort_keys=True),
+        "response": json.dumps(snapshot, ensure_ascii=False, default=str),
+        "fetched_at": datetime.now(UTC).isoformat(),
+    }
+    return _backend("ops").write_raw("ops", [row], _BRONZE_KEYS)
 
 
 def collect_notam(dry_run: bool = False, delta_root: str = "data/raw") -> dict[str, int]:
@@ -109,7 +136,12 @@ def collect_notam(dry_run: bool = False, delta_root: str = "data/raw") -> dict[s
         "snapshot_at": snapshot_at.isoformat(),
         "layers": layers_data,
     }
-    write_raw_snapshot(TABLE_NAME, NOTAM_FEATURE_SERVER_URL, SNAPSHOT_PARAMS, snapshot, delta_root)
+    if _is_free_mode():
+        _write_free(snapshot)
+    else:
+        write_raw_snapshot(
+            TABLE_NAME, NOTAM_FEATURE_SERVER_URL, SNAPSHOT_PARAMS, snapshot, delta_root
+        )
     total_features = sum(payload["count"] for payload in layers_data)
     logger.info(
         "NOTAM guardado en Bronze: %d capas, %d features en total",
