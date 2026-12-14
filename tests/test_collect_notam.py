@@ -10,6 +10,7 @@ import importlib.util
 import logging
 from pathlib import Path
 
+import pytest
 import requests
 
 from aeropredict.sources import notam_enaire
@@ -173,6 +174,7 @@ def test_adapter_propagates_network_errors(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_collect_writes_snapshot_with_both_layers(monkeypatch):
     module = _load_collect_notam_module()
     monkeypatch.setattr(

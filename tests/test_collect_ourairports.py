@@ -321,6 +321,7 @@ def test_parse_skips_rows_without_ident():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_collect_ourairports_writes_bronze(tmp_path, monkeypatch):
     """Cada dataset → su tabla: snapshot (overwrite) PRIMERO, csv (append) después."""
     module = _load_collect_module()
@@ -377,6 +378,7 @@ def test_collect_ourairports_writes_bronze(tmp_path, monkeypatch):
     assert calls[2][1][2] == {"dataset": "runways"}
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_collect_ourairports_writes_mongo_normalized(tmp_path, monkeypatch):
     """write_airports/write_runways reciben los docs normalizados (no el CSV)."""
     module = _load_collect_module()
@@ -422,6 +424,7 @@ def test_collect_ourairports_writes_mongo_normalized(tmp_path, monkeypatch):
     assert "_id" not in captured["runways"][0]
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_collect_ourairports_mongo_unavailable_does_not_fail_run(
     tmp_path, monkeypatch, caplog,
 ):
@@ -459,6 +462,7 @@ def test_collect_ourairports_mongo_unavailable_does_not_fail_run(
     assert any("Mongo" in record.message for record in caplog.records)
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_collect_ourairports_skips_empty_dataset(tmp_path, monkeypatch):
     """Dataset descargado vacío → skip (sin fila vacía, sin tocar el otro)."""
     module = _load_collect_module()
@@ -491,6 +495,7 @@ def test_collect_ourairports_skips_empty_dataset(tmp_path, monkeypatch):
     assert all(args[0] == "ourairports_airports" for _, args in calls)
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_collect_ourairports_csv_without_header_logs_error(tmp_path, monkeypatch, caplog):
     """CSV sin cabecera → error claro; ese dataset no se escribe en Bronze."""
     module = _load_collect_module()

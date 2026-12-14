@@ -138,6 +138,7 @@ def test_free_subscriptions_use_factory_subscriptions_group(module, monkeypatch)
 # ===================================================================
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_happy_path_inserts_alert_and_emails(module, fake_persistence, monkeypatch):
     """Suscripción sobre umbral → alerta insertada + email intentado."""
     _set_subscriptions(monkeypatch, [_subscription()])
@@ -169,6 +170,7 @@ def test_happy_path_inserts_alert_and_emails(module, fake_persistence, monkeypat
     assert "45" in email_calls[0][2]
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_severe_delay_uses_severe_severity(module, fake_persistence, monkeypatch):
     """Retraso > 60 min → severidad ``severe``."""
     _set_subscriptions(monkeypatch, [_subscription()])
@@ -185,6 +187,7 @@ def test_severe_delay_uses_severe_severity(module, fake_persistence, monkeypatch
 # ===================================================================
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_no_subscriptions_is_noop(module, fake_persistence, monkeypatch):
     """Sin suscripciones → no-op (no escribe, no envía)."""
     _set_subscriptions(monkeypatch, [])
@@ -203,6 +206,7 @@ def test_no_subscriptions_is_noop(module, fake_persistence, monkeypatch):
     assert fake_persistence["inserted"] == []
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_below_threshold_no_alert(module, fake_persistence, monkeypatch):
     """Retraso bajo el umbral → sin alerta."""
     _set_subscriptions(monkeypatch, [_subscription(threshold_minutes=60)])
@@ -220,6 +224,7 @@ def test_below_threshold_no_alert(module, fake_persistence, monkeypatch):
 # ===================================================================
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_per_flight_failure_isolation(module, fake_persistence, monkeypatch):
     """Un vuelo que falla no rompe el run; el resto se procesa."""
     subs = [
@@ -249,6 +254,7 @@ def test_per_flight_failure_isolation(module, fake_persistence, monkeypatch):
 # ===================================================================
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_idempotent_skips_recent_alert(module, fake_persistence, monkeypatch):
     """Alerta reciente del mismo vuelo → skip (sin duplicar)."""
     _set_subscriptions(monkeypatch, [_subscription()])
@@ -262,6 +268,7 @@ def test_idempotent_skips_recent_alert(module, fake_persistence, monkeypatch):
     assert fake_persistence["inserted"] == []
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_old_alert_does_not_skip(module, fake_persistence, monkeypatch):
     """Alerta antigua (fuera de la ventana) → se alerta de nuevo."""
     _set_subscriptions(monkeypatch, [_subscription()])
@@ -276,6 +283,7 @@ def test_old_alert_does_not_skip(module, fake_persistence, monkeypatch):
     assert stats["alerts_written"] == 1
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_force_bypasses_idempotency(module, fake_persistence, monkeypatch):
     """``--force`` ignora la ventana de idempotencia."""
     _set_subscriptions(monkeypatch, [_subscription()])
@@ -294,6 +302,7 @@ def test_force_bypasses_idempotency(module, fake_persistence, monkeypatch):
 # ===================================================================
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_dry_run_writes_nothing(module, fake_persistence, monkeypatch):
     """``--dry-run`` no escribe alertas ni envía emails."""
     _set_subscriptions(monkeypatch, [_subscription()])
@@ -314,6 +323,7 @@ def test_dry_run_writes_nothing(module, fake_persistence, monkeypatch):
 # ===================================================================
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_email_disabled_by_default_still_persists(module, fake_persistence, monkeypatch):
     """Email apagado por defecto → alerta persistida con ``email_sent=False``."""
     _set_subscriptions(monkeypatch, [_subscription()])
@@ -326,6 +336,7 @@ def test_email_disabled_by_default_still_persists(module, fake_persistence, monk
     assert fake_persistence["inserted"][0]["email_sent"] is False
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_subscription_without_email_persists_without_email(module, fake_persistence, monkeypatch):
     """Suscripción sin email → alerta persistida, email no intentado."""
     _set_subscriptions(monkeypatch, [_subscription(email=None)])
@@ -347,6 +358,7 @@ def test_subscription_without_email_persists_without_email(module, fake_persiste
 # ===================================================================
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_main_dry_run_exit_zero(module, monkeypatch):
     """``main(["--dry-run"])`` → exit 0 sin efectos."""
     _set_subscriptions(monkeypatch, [_subscription()])
@@ -356,6 +368,7 @@ def test_main_dry_run_exit_zero(module, monkeypatch):
     assert module.main(["--dry-run"]) == 0
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_main_force_flag_accepted(module, fake_persistence, monkeypatch):
     """``main(["--force"])`` → exit 0."""
     _set_subscriptions(monkeypatch, [_subscription()])

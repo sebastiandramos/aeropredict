@@ -1,6 +1,8 @@
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 
 def _load_collect_weather_module():
     module_path = Path(__file__).resolve().parents[1] / "scripts" / "collect_weather.py"
@@ -39,6 +41,7 @@ class DummyAdapter:
         }
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_collect_weather_only_writes_bronze(monkeypatch):
     module = _load_collect_weather_module()
 
@@ -69,6 +72,7 @@ def test_collect_weather_only_writes_bronze(monkeypatch):
     assert raw_calls
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_collect_weather_persists_airport_code_in_bronze_payload(monkeypatch):
     """El payload guardado en Bronze debe conservar ``airport_code``.
 

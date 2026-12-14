@@ -43,6 +43,7 @@ def test_build_weather_docs_from_bronze_payload():
     assert docs[0]["precipitation"] == 0.0
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_read_weather_pushes_down_day_range_filter(monkeypatch: pytest.MonkeyPatch):
     """_read_bronze_weather filters the Delta read to the target calendar day."""
     module = _load_bronze_to_silver_module()

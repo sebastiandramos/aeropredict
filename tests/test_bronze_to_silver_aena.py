@@ -22,6 +22,9 @@ from unittest.mock import MagicMock
 import pyarrow as pa
 import pytest
 
+pytestmark = pytest.mark.usefixtures("medallion_mode")
+
+
 # ---------------------------------------------------------------------------
 # Load the script module (scripts/ is not a package)
 # ---------------------------------------------------------------------------
