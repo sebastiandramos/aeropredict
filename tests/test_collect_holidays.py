@@ -113,6 +113,7 @@ def test_nager_writes_csv_via_collect_holidays(monkeypatch):
     assert "2026-01-01" in csv_text
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_nager_dedup_skips_existing_row(monkeypatch):
     module = _load_collect_holidays_module()
 

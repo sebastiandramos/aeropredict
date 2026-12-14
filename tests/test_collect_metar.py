@@ -169,6 +169,7 @@ def test_collect_metar_writes_bronze(monkeypatch):
     assert len(lines) == 3  # header + 2 informes
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_collect_metar_skips_empty_response(monkeypatch):
     module = _load_collect_metar_module()
 
@@ -336,6 +337,7 @@ def test_collect_metar_two_runs_both_write(monkeypatch):
     assert raw_calls[0][2]["ingestion_ts"] != raw_calls[1][2]["ingestion_ts"]
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_collect_metar_all_batches_fail_returns_errors(monkeypatch):
     module = _load_collect_metar_module()
 
