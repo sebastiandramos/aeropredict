@@ -25,7 +25,7 @@ jobs:
           - backend: medallion
             test_command: DATA_BACKEND=medallion pytest tests/ --cov=src/aeropredict --cov-report=term-missing --cov-fail-under=55 --tb=short -q
           - backend: free
-            test_command: DATA_BACKEND=free ATLAS_TIER=m0 pytest tests/test_ci_free_mode.py tests/test_config.py tests/test_storage_config.py tests/test_storage_factory.py tests/test_storage_atlas.py tests/test_storage_turso.py tests/test_storage_motherduck.py tests/test_storage_neon.py tests/test_storage_medallion.py tests/test_storage_routing_collectors.py tests/test_storage_routing_pipeline.py tests/test_cross_engine_transformation.py tests/test_migrate_medallion_to_free.py tests/test_free_retention.py tests/test_free_backup_restore.py tests/test_app_persistence_routes.py --tb=short -q
+            test_command: DATA_BACKEND=free ATLAS_TIER=m0 pytest tests/ --tb=short -q
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

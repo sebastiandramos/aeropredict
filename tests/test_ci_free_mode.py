@@ -14,11 +14,9 @@ def test_ci_has_free_mode_matrix():
     assert "ruff check scripts/ src/ tests/" in text
 
 
-def test_ci_free_leg_runs_credential_free_subset():
+def test_ci_free_leg_runs_full_suite():
+    """La waiver de paridad está cerrada: la pierna free ejecuta la suite completa."""
     text = read_ci_workflow()
-    assert "DATA_BACKEND=free ATLAS_TIER=m0 pytest tests/test_ci_free_mode.py" in text
-    assert (
-        "tests/test_free_backup_restore.py tests/test_app_persistence_routes.py --tb=short -q"
-        in text
-    )
+    assert "DATA_BACKEND=free ATLAS_TIER=m0 pytest tests/ --tb=short -q" in text
+    # Sin gate de cobertura en la pierna free (el gate >=55% vive en medallion).
     assert "DATA_BACKEND=free ATLAS_TIER=m0 pytest tests/ --cov" not in text
