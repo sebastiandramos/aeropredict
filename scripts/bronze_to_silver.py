@@ -197,19 +197,35 @@ def _rejection_payload(payload: Any) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
 
 
+# Rejections are accumulated in memory and flushed once at the end of
+# ``main``: pure builders run before any backend exists (CI parity), so
+# recording a rejection must never construct a backend.
+_INGEST_REJECTIONS: list[dict[str, Any]] = []
+
+
 def _record_free_rejection(source: str, reason: str, payload: Any) -> None:
-    """Persist an invalid row in the Turso-owned ``ingest_rejections`` table."""
+    """Accumulate an invalid row for the Turso-owned ``ingest_rejections`` table."""
     if not _is_free_mode():
         return
-    _backend("ops").upsert_entity(
+    _INGEST_REJECTIONS.append({
+        "source": source,
+        "reason": reason,
+        "payload": _rejection_payload(payload),
+    })
+
+
+def _flush_ingest_rejections(backend: Any) -> int:
+    """Upsert accumulated rejections and clear the buffer; returns rows written."""
+    if not _INGEST_REJECTIONS:
+        return 0
+    pending = list(_INGEST_REJECTIONS)
+    backend.upsert_entity(
         "ingest_rejections",
-        [{
-            "source": source,
-            "reason": reason,
-            "payload": _rejection_payload(payload),
-        }],
+        pending,
         ("source", "reason", "payload"),
     )
+    _INGEST_REJECTIONS.clear()
+    return len(pending)
 
 
 def _free_ops_rows(source: str) -> list[dict[str, Any]]:
@@ -1463,6 +1479,9 @@ def main(argv: list[str] | None = None) -> int:
     notam_failures = _process_notam_rows(notam_rows, args.dry_run)
     if notam_failures and not args.dry_run:
         exit_code = 1
+
+    if free and ops_backend is not None:
+        _flush_ingest_rejections(ops_backend)
 
     close_silver()
     return exit_code
