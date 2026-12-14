@@ -30,7 +30,9 @@ dev = [
     "httpx>=0.27",  # requerido por fastapi.testclient (starlette.testclient)
 ]
 ml = [
-    "scikit-learn>=1.4",
+    # Pin a la serie 1.9: el artefacto del modelo (models/*.pkl) se serializó
+    # con scikit-learn 1.9 y no se puede des-serializar con 1.10 (Tree.__cinit__).
+    "scikit-learn>=1.9,<1.10",
     "numpy>=1.26",
     "pandas>=2",
     "lightgbm>=4.3",
