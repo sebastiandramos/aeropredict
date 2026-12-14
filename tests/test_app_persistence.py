@@ -14,6 +14,8 @@ import pytest
 
 from aeropredict.app import persistence
 
+pytestmark = pytest.mark.usefixtures("medallion_mode")
+
 # ===================================================================
 # Fakes en memoria
 # ===================================================================

@@ -25,6 +25,23 @@ import pytest
 
 logger = logging.getLogger(__name__)
 
+
+@pytest.fixture
+def medallion_mode(monkeypatch):
+    """Pin DATA_BACKEND=medallion for tests that stub legacy write paths.
+
+    The full suite runs under ``DATA_BACKEND=free`` in the CI parity check;
+    these tests exercise medallion-specific branches (``write_raw_json``,
+    Mongo Silver, gold tables) and stub them, so the storage factory must
+    resolve the medallion backend without touching real services.
+    """
+    monkeypatch.setenv("DATA_BACKEND", "medallion")
+    from aeropredict import storage_factory
+
+    storage_factory.reset_backends()
+    yield
+    storage_factory.reset_backends()
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------

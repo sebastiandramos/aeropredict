@@ -8,6 +8,7 @@ sin red, sin DB, sin Delta real. La capa HTTP se mockea en
 import importlib.util
 from pathlib import Path
 
+import pytest
 import requests
 
 from aeropredict.sources import metar
@@ -126,6 +127,7 @@ def test_metar_adapter_returns_none_on_api_failure(monkeypatch):
     assert metar.MetarAWCAdapter().get_metars(["LEMD"], hours=2) is None
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_collect_metar_writes_bronze(monkeypatch):
     module = _load_collect_metar_module()
 
@@ -188,6 +190,7 @@ def test_collect_metar_skips_empty_response(monkeypatch):
     assert raw_calls == []
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_collect_metar_dedupes_existing_row(monkeypatch):
     module = _load_collect_metar_module()
 
@@ -302,6 +305,7 @@ def test_metar_adapter_unexpected_exception_is_caught_per_batch(monkeypatch):
     assert result["errors"] == 1
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_collect_metar_two_runs_both_write(monkeypatch):
     module = _load_collect_metar_module()
 

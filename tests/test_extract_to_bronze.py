@@ -31,6 +31,8 @@ from scripts.extract_opensky_to_bronze import (  # noqa: E402
     _get_bronze_dates,
 )
 
+pytestmark = pytest.mark.usefixtures("medallion_mode")
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@ import importlib.util
 from pathlib import Path
 
 import holidays
+import pytest
 
 from aeropredict.sources.nager import NagerAdapter
 from aeropredict.sources.python_holidays import PythonHolidaysAdapter
@@ -80,6 +81,7 @@ class _OkPython:
         return PYTHON_SAMPLE
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_nager_writes_csv_via_collect_holidays(monkeypatch):
     module = _load_collect_holidays_module()
     _patch_adapters(module, monkeypatch, _OkNager, _OkPython)
@@ -132,6 +134,7 @@ def test_nager_dedup_skips_existing_row(monkeypatch):
     assert csv_calls == []
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_python_writes_snapshot_via_collect_holidays(monkeypatch):
     module = _load_collect_holidays_module()
     _patch_adapters(module, monkeypatch, _OkNager, _OkPython)
@@ -193,6 +196,7 @@ def test_main_dry_run_exit_0(monkeypatch):
     assert module.main(["--dry-run", "--year", "2026"]) == 0
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_main_all_failed_exit_1(monkeypatch):
     module = _load_collect_holidays_module()
 

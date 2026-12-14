@@ -11,6 +11,7 @@ import importlib.util
 import logging
 from pathlib import Path
 
+import pytest
 import requests
 
 from aeropredict.sources import eurocontrol
@@ -197,6 +198,7 @@ def test_download_pru_csvs_404_marks_error_and_continues(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_collect_eurocontrol_writes_bronze(tmp_path, monkeypatch):
     """Los 2 primeros CSVs → write_raw_csv; el último anual → write_raw_snapshot."""
     module = _load_collect_module()
@@ -325,6 +327,7 @@ def test_collect_eurocontrol_logs_url_drift(tmp_path, monkeypatch, caplog):
     assert any("URL drift" in record.message for record in caplog.records)
 
 
+@pytest.mark.usefixtures("medallion_mode")
 def test_collect_eurocontrol_skips_empty_files(tmp_path, monkeypatch):
     """Contenido vacío → skip (no se escribe fila vacía, no se toca el snapshot)."""
     module = _load_collect_module()

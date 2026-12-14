@@ -20,6 +20,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import build_feature_store as bfs
 
+pytestmark = pytest.mark.usefixtures("medallion_mode")
+
 # ------------------------------------------------------------------
 # compute_retraso
 # ------------------------------------------------------------------

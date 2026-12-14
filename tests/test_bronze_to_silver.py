@@ -26,6 +26,8 @@ import pytest
 
 from aeropredict.opensky.models import Flight
 
+pytestmark = pytest.mark.usefixtures("medallion_mode")
+
 # ---------------------------------------------------------------------------
 # Load the script module (scripts/ is not a package)
 # ---------------------------------------------------------------------------
