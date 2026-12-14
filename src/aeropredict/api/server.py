@@ -29,6 +29,7 @@ from fastapi import (
     Response,
     status,
 )
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import APIKeyHeader
 
 from .models import (
@@ -270,7 +271,6 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 # CORS - permite llamadas desde GitHub Pages / frontend
-from fastapi.middleware.cors import CORSMiddleware
 origins = os.getenv("CORS_ORIGINS","*").split(",")
 app.add_middleware(
     CORSMiddleware,
