@@ -35,6 +35,21 @@ def _quote(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+# Remote Hrana statements pay a network round-trip each: batch rows into
+# multi-VALUES inserts. 4000 bind params is safely below the limits probed on
+# real Turso (3000 params OK in <0.4s) and local SQLite (32766 default).
+_MAX_ROWS_PER_STATEMENT = 500
+_MAX_PARAMS_PER_STATEMENT = 4000
+
+
+def _chunk_rows(rows: list[dict]) -> Iterator[list[dict]]:
+    """Yield row chunks sized so one multi-VALUES insert stays under limits."""
+    ncols = max((len(r) for r in rows), default=1) or 1
+    size = max(1, min(_MAX_ROWS_PER_STATEMENT, _MAX_PARAMS_PER_STATEMENT // ncols))
+    for i in range(0, len(rows), size):
+        yield rows[i : i + size]
+
+
 def _set_busy_timeout(connection: Any) -> None:
     """Best-effort busy timeout; remote Turso/Hrana may reject PRAGMA."""
     try:
@@ -169,9 +184,21 @@ class TursoBackend:
         return columns
 
     def _normalize_value(self, value: Any) -> Any:
+        """Coerce values to SQLite/libSQL-safe scalars.
+
+        Remote Turso/Hrana rejects Python datetime/bytes/arbitrary objects as
+        bind parameters ("Unsupported parameter type"), so everything that is
+        not a plain scalar is stringified here.
+        """
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
         if isinstance(value, (dict, list)):
             return json.dumps(value, sort_keys=True, separators=(",", ":"))
-        return value
+        if hasattr(value, "isoformat"):
+            return value.isoformat()
+        if isinstance(value, (bytes, bytearray)):
+            return bytes(value).hex()
+        return str(value)
 
     def _upsert_rows(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
         if not rows:
@@ -184,31 +211,42 @@ class TursoBackend:
         conn = self._connect()
 
         def do_write() -> int:
-            for row in rows:
-                missing = [key for key in keys if key not in row]
-                if missing:
-                    raise ValueError(
-                        f"Row for group {group!r} is missing key field {missing[0]!r}"
-                    )
-                columns = [_assert_identifier(str(k), "column") for k in row.keys()]
+            for chunk in _chunk_rows(rows):
+                columns: list[str] = []
+                seen: set[str] = set()
+                for row in chunk:
+                    missing = [key for key in keys if key not in row]
+                    if missing:
+                        raise ValueError(
+                            f"Row for group {group!r} is missing key field {missing[0]!r}"
+                        )
+                    for name in row:
+                        column = _assert_identifier(str(name), "column")
+                        if column not in seen:
+                            seen.add(column)
+                            columns.append(column)
                 quoted_cols = ", ".join(_quote(c) for c in columns)
-                placeholders = ", ".join("?" for _ in columns)
+                row_placeholders = "(" + ", ".join("?" for _ in columns) + ")"
+                values_sql = ", ".join(row_placeholders for _ in chunk)
                 update_cols = [c for c in columns if c not in keys]
                 if update_cols:
                     updates = ", ".join(f"{_quote(c)}=excluded.{_quote(c)}" for c in update_cols)
                     conflict = ", ".join(_quote(k) for k in keys)
                     sql = (
-                        f"INSERT INTO {_quote(table)} ({quoted_cols}) VALUES ({placeholders}) "
+                        f"INSERT INTO {_quote(table)} ({quoted_cols}) VALUES {values_sql} "
                         f"ON CONFLICT({conflict}) DO UPDATE SET {updates}"
                     )
                 else:
                     conflict = ", ".join(_quote(k) for k in keys)
                     sql = (
-                        f"INSERT INTO {_quote(table)} ({quoted_cols}) VALUES ({placeholders}) "
+                        f"INSERT INTO {_quote(table)} ({quoted_cols}) VALUES {values_sql} "
                         f"ON CONFLICT({conflict}) DO NOTHING"
                     )
-                values = [self._normalize_value(row[c]) for c in columns]
-                conn.execute(sql, values)
+                params: list[Any] = []
+                for row in chunk:
+                    row_map = {str(k): v for k, v in row.items()}
+                    params.extend(self._normalize_value(row_map.get(c)) for c in columns)
+                conn.execute(sql, params)
             conn.commit()
             return len(rows)
 
