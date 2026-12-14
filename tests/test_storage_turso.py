@@ -28,6 +28,19 @@ def test_query_filters_by_date():
     rows = b.query("raw", {"flight_date": "2026-11-29"}, ("icao24",), 10)
     assert rows == [{"icao24": "b"}]
 
+def test_ensure_table_tolerates_case_insensitive_duplicate_columns():
+    b = make_backend()
+    # SQLite identifiers are case-insensitive: a later batch carrying "YEAR"
+    # (e.g. EUROCONTROL PRU headers) must not ALTER a column already created
+    # as "year".
+    row_low = {"flight_date": "2026-12-13", "icao24": "x", "year": 2025}
+    row_up = {"flight_date": "2026-12-13", "icao24": "y", "YEAR": 2026}
+    b.write_raw("ops", [row_low], ("flight_date", "icao24"))
+    b.write_raw("ops", [row_up], ("flight_date", "icao24"))
+    rows = b.query("ops", {"icao24": "y"}, (), 10)
+    assert rows[0]["year"] == 2026
+
+
 def test_invalid_row_is_written_to_ingest_rejections():
     b = make_backend()
     b.upsert_entity("ingest_rejections", [

@@ -130,18 +130,26 @@ class TursoBackend:
             f"CREATE TABLE IF NOT EXISTS {_quote(table)} (_rowid INTEGER PRIMARY KEY AUTOINCREMENT)"
         )
         columns = self._table_columns(table)
+        # SQLite identifiers are case-insensitive: "YEAR" and "year" collide,
+        # so membership checks must be case-folded to keep ALTER TABLE valid.
+        lowered = {column.lower() for column in columns}
         wanted: list[str] = []
+        seen: set[str] = set()
         for field in key_fields:
-            wanted.append(_assert_identifier(field, "key field"))
+            name = _assert_identifier(field, "key field")
+            if name.lower() not in seen:
+                seen.add(name.lower())
+                wanted.append(name)
         for row in rows:
             for field in row.keys():
                 name = _assert_identifier(str(field), "column")
-                if name not in wanted:
+                if name.lower() not in seen:
+                    seen.add(name.lower())
                     wanted.append(name)
         for column in wanted:
-            if column not in columns:
+            if column.lower() not in lowered:
                 conn.execute(f"ALTER TABLE {_quote(table)} ADD COLUMN {_quote(column)}")
-                columns.add(column)
+                lowered.add(column.lower())
         if key_fields:
             key_cols = ", ".join(_quote(_assert_identifier(f, "key field")) for f in key_fields)
             index_name = _quote(f"ux_{table}_{'_'.join(key_fields)}")
