@@ -433,13 +433,29 @@ def compute_relative_humidity(temp: float | None, dewp: float | None) -> float |
     return round(max(0.0, min(100.0, relh)), 1)
 
 
+def _metar_response_records(response: str) -> list[dict[str, Any]]:
+    """Interpreta un payload METAR crudo como JSON (API AWC) o CSV (legacy).
+
+    El colector guarda ``response`` tal y como llega de aviationweather.gov:
+    hoy es un array JSON con claves camelCase; se mantiene el fallback CSV
+    para payloads antiguos y fixtures.
+    """
+    text = response.strip()
+    if text.startswith("[") or text.startswith("{"):
+        decoded = json.loads(text)
+        if isinstance(decoded, dict):
+            decoded = [decoded]
+        return [item for item in decoded if isinstance(item, dict)]
+    return list(csv.DictReader(io.StringIO(text)))
+
+
 def _build_metar_docs(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Construye documentos METAR para MongoDB a partir de filas Bronze.
 
-    Cada fila Bronze contiene en ``response`` el texto CSV plano (header + una
-    fila por informe, columnas camelCase de ``aeropredict.sources.metar``). Se
-    omiten las filas CSV sin ``icaoId``. Los campos numéricos se coercionan con
-    ``_coerce_int``/``_coerce_float`` (vacío o no numérico → None).
+    Cada fila Bronze contiene en ``response`` el payload crudo de la API AWC
+    (JSON camelCase hoy, CSV en fixtures antiguos). Se omiten las filas sin
+    ``icaoId``. Los campos numéricos se coercionan con ``_coerce_int``/
+    ``_coerce_float`` (vacío o no numérico → None).
     """
     docs: list[dict[str, Any]] = []
     for row in rows:
@@ -447,9 +463,8 @@ def _build_metar_docs(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not response:
             continue
         try:
-            reader = csv.DictReader(io.StringIO(response))
-            for csv_row in reader:
-                icao_id = (csv_row.get("icao_id") or csv_row.get("icaoId") or "").strip()
+            for csv_row in _metar_response_records(response):
+                icao_id = str(csv_row.get("icao_id") or csv_row.get("icaoId") or "").strip()
                 if not icao_id:
                     continue
                 temp = _coerce_float(csv_row.get("temp"))
@@ -1156,6 +1171,12 @@ def _process_metar_rows(
                 logger.info(
                     "METAR: hour=%s rows=%d docs=%d (dry-run)",
                     hour_key, len(hour_rows), len(docs),
+                )
+                continue
+            if not docs:
+                logger.warning(
+                    "METAR: hour=%s rows=%d docs=0; no se checkpointea para permitir reintento",
+                    hour_key, len(hour_rows),
                 )
                 continue
             _write_silver_entity("metar", docs)

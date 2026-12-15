@@ -306,7 +306,7 @@ def test_build_feature_store_uses_factory_in_free_mode(monkeypatch: pytest.Monke
     reset_backends()
     calls: list[str] = []
     sinks = _fake_factory(monkeypatch, calls)
-    _seed(sinks, "derived", [
+    _seed(sinks, "ops", [
         {
             "_entity": "departures",
             "aena_airport_iata": "MAD",
