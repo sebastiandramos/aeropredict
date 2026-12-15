@@ -165,7 +165,7 @@ jobs:
       - name: Instalar dependencias
         run: pip install -e ".[free]"
       - uses: dopplerhq/cli-action@v3
-      - name: Sync entity tables (flights, aircraft, weather) → Derived free
+      - name: Entity sync (free: entidades ya en ops, derived solo agregados)
         run: doppler run -- python scripts/silver_to_gold_entities.py
         env:
           DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}

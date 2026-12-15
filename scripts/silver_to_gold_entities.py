@@ -12,7 +12,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import sys
 from datetime import UTC, datetime, timedelta
@@ -66,44 +65,15 @@ def _backend(group: str):
     return get_storage_backend(group)
 
 
-def _free_entity_name(row: dict[str, Any]) -> str:
-    """Tag an ops row with its entity when the source has no explicit tag."""
-    tag = row.get("_entity")
-    if tag:
-        return str(tag)
-    if "typecode" in row or "manufacturer" in row or "registration" in row:
-        return "aircraft"
-    if "airport_code" in row:
-        return "weather"
-    if "flight_number" in row or "aena_airport_iata" in row:
-        return "aena_infovuelos"
-    if "icao_id" in row or "raw_ob" in row:
-        return "metar"
-    if "country_code" in row or "local_name" in row:
-        return "holidays"
-    if "source_file" in row:
-        return "eurocontrol_pru"
-    if "feature" in row or "layer" in row:
-        return "notam"
-    if "ident" in row or "iata_code" in row:
-        return "airports"
-    if "airport_ident" in row or "le_ident" in row:
-        return "runways"
-    return "flights"
-
-
-def _free_derived_rows(ops: Any) -> list[dict[str, Any]]:
-    """Prepare ops rows for the derived backend without copying them verbatim."""
-    rows: list[dict[str, Any]] = []
-    for doc in ops.iterate("ops", {}, 2000):
-        row = dict(doc)
-        row["_entity"] = _free_entity_name(row)
-        row["_row_key"] = json.dumps(row, sort_keys=True, default=str)
-        rows.append(row)
-    return rows
-
-
 def _main_free(args: argparse.Namespace) -> int:
+    """No-op en free: las entidades ya viven en Turso ops (una sola copia).
+
+    El trabajo medallion copia entidades de Mongo Silver a Postgres Gold. En
+    free esas entidades ya están en su única copia enrutada (Turso ops) y
+    ``derived`` (MotherDuck) guarda solo agregados: volver a volcar ops
+    duplicaría cada fila —rompiendo el contrato de una copia lógica por fila—
+    y obligaría a re-escanear toda la tabla en cada run.
+    """
     ops = _backend("ops")
     if args.dry_run:
         logger.info(
@@ -113,16 +83,11 @@ def _main_free(args: argparse.Namespace) -> int:
         )
         return 0
 
-    rows = _free_derived_rows(ops)
-    written = 0
-    if rows:
-        written = _backend("derived").write_aggregate(
-            "derived", rows, ("_entity", "_row_key")
-        )
-    _backend("checkpoints").set_checkpoint(
-        CHECKPOINT_COLLECTION, "entities_synced", written
+    _backend("checkpoints").set_checkpoint(CHECKPOINT_COLLECTION, "entities_synced", 0)
+    logger.info(
+        "SINCRONIZACIÓN COMPLETADA (free): 0 filas - las entidades ya viven en ops "
+        "(una sola copia lógica); derived solo guarda materializaciones"
     )
-    logger.info("SINCRONIZACIÓN COMPLETADA (free): %d filas", written)
     return 0
 
 
