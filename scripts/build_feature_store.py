@@ -173,6 +173,22 @@ def _backend(group: str):
     return get_storage_backend(group)
 
 
+def _index_weather_rows(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Agrupa filas METAR/weather por ICAO (icao_id o airport_code).
+
+    Evita re-escanear todo el origen por cada departure: la b�squeda del METAR
+    de corte pasa de O(fuentes x departures) a O(1) con buckets peque�os.
+    """
+    index: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        if row.get("obs_time") is None:
+            continue
+        key = row.get("icao_id") or row.get("airport_code")
+        if key:
+            index.setdefault(str(key), []).append(row)
+    return index
+
+
 def _free_weather(rows: list[dict[str, Any]], icao: str, cut_epoch: float) -> dict[str, Any] | None:
     candidates = [
         row for row in rows
@@ -215,6 +231,8 @@ def build_features_from_source(
     if not departures:
         return 0
 
+    weather_by_icao = _index_weather_rows(source_rows)
+
     rows: list[dict[str, Any]] = []
     for flight in departures:
         scheduled_local = flight.get("scheduled_local")
@@ -236,7 +254,9 @@ def build_features_from_source(
         if not (0 <= sched_dt.hour <= 23 and 1 <= sched_dt.isoweekday() <= 7):
             continue
 
-        weather = _free_weather(source_rows, icao, scheduled_to_cut_epoch(scheduled_local))
+        weather = _free_weather(
+            weather_by_icao.get(icao, []), icao, scheduled_to_cut_epoch(scheduled_local)
+        )
         rows.append({
             "aena_airport_iata": airport_iata,
             "flight_number": flight_number,
@@ -267,8 +287,15 @@ def build_features_from_source(
 
 
 def _build_feature_store_free(dry_run: bool, reset: bool, force: bool) -> int:
-    """Materialize computed features into the routed feature_store backend."""
-    return build_features_from_source(dry_run=dry_run, reset=reset, force=force)
+    """Materialize computed features into the routed feature_store backend.
+
+    In free mode the AENA departures and the METAR rows both live in the
+    Turso-owned ``ops`` group (``derived`` only holds aggregates/entities), so
+    the source must be ``ops``.
+    """
+    return build_features_from_source(
+        source_group="ops", dry_run=dry_run, reset=reset, force=force
+    )
 
 
 def _resolve_icao(iata: str, pg_conn: Any) -> str | None:

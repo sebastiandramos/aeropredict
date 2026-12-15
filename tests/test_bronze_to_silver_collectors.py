@@ -93,6 +93,72 @@ def test_build_metar_docs_empty_response_yields_no_docs():
 
 
 # ---------------------------------------------------------------------------
+# METAR (NOAA AWC) - respuesta JSON real de la API (camelCase)
+# ---------------------------------------------------------------------------
+
+METAR_JSON = json.dumps([
+    {
+        "icaoId": "LEMD",
+        "rawOb": "METAR LEMD 140930Z 25008KT 9999 FEW025 12/07 Q1015 NOSIG",
+        "receiptTime": "2026-12-14T09:35:00.000Z",
+        "obsTime": 1765707000,
+        "temp": 12.0,
+        "dewp": 7.0,
+        "wdir": 250,
+        "wspd": 8,
+        "wgst": None,
+        "visib": "9999",
+        "altim": 1015.0,
+        "fltCat": "VFR",
+        "clouds_base": 2500,
+    },
+    {
+        "icaoId": None, "rawOb": "", "receiptTime": "", "obsTime": None,
+        "temp": None, "dewp": None, "wdir": None, "wspd": None, "wgst": None,
+        "visib": "", "altim": None, "fltCat": "", "clouds_base": None,
+    },
+])
+
+
+def test_build_metar_docs_parses_json_response_from_ops():
+    """La API AWC devuelve JSON; el builder no debe tratarlo como CSV vacío."""
+    module = _load_bronze_to_silver_module()
+    rows = [_bronze_row("metar_awc", "https://aviationweather.gov/api/data/metar",
+                        {"ids": "LEMD", "hours": 48}, METAR_JSON)]
+
+    docs = module._build_metar_docs(rows)
+
+    assert len(docs) == 1  # la entrada sin icaoId se omite
+    assert docs[0]["icao_id"] == "LEMD"
+    assert docs[0]["obs_time"] == 1765707000
+    assert docs[0]["temp"] == 12.0
+    assert docs[0]["raw_ob"].startswith("METAR LEMD")
+
+
+def test_process_metar_rows_does_not_checkpoint_hours_without_docs(monkeypatch):
+    """Horas con filas pero 0 docs no se checkpointean (reintento en el siguiente run)."""
+    from datetime import UTC, datetime
+
+    module = _load_bronze_to_silver_module()
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(module, "_get_checkpoint_values", lambda collection: set())
+    monkeypatch.setattr(
+        module, "_add_checkpoint_value",
+        lambda collection, value: calls.append((collection, value)),
+    )
+    monkeypatch.setattr(module, "_write_silver_entity", lambda name, docs: len(docs))
+
+    fetched = datetime(2026, 12, 14, 9, 0, tzinfo=UTC)
+    empty = [{"fetched_at": fetched, "response": "[{\"icaoId\": null}]"}]
+    assert module._process_metar_rows(empty, False, None) == 0
+    assert calls == []  # docs=0 → sin checkpoint
+
+    valid = [{"fetched_at": fetched, "response": METAR_CSV}]
+    assert module._process_metar_rows(valid, False, None) == 0
+    assert calls == [(module.CHECKPOINT_COLLECTION_METAR, "2026-12-14T09:00")]
+
+
+# ---------------------------------------------------------------------------
 # Humedad relativa (Magnus-Tetens) — compute_relative_humidity
 # ---------------------------------------------------------------------------
 

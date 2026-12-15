@@ -827,3 +827,89 @@ class TestMagnusDewPoint:
         assert bfs._magnus_dew_point(20.0, 0.0) is None
         assert bfs._magnus_dew_point(20.0, -5.0) is None
         assert bfs._magnus_dew_point(20.0, 150.0) is None
+
+
+# ------------------------------------------------------------------
+# Free mode: feature store reads Turso ops (AENA departures + METAR)
+# ------------------------------------------------------------------
+
+
+class TestFreeFeatureStoreReadsOps:
+    """In free mode the source group must be ``ops`` (not ``derived``)."""
+
+    def _fake_backend(self, rows=None):
+        class FakeBackend:
+            def __init__(self):
+                self.rows = rows or []
+                self.written = []
+                self.checkpoint = None
+
+            def iterate(self, group, filters, batch_size):
+                return iter(self.rows)
+
+            def delete_all(self, group):
+                return 0
+
+            def write_feature_row(self, group, new_rows, keys):
+                self.written.extend(new_rows)
+                return len(new_rows)
+
+            def get_checkpoint(self, collection, key):
+                return self.checkpoint
+
+            def set_checkpoint(self, collection, key, value):
+                self.checkpoint = value
+
+        return FakeBackend()
+
+    def test_free_build_reads_ops_and_joins_metar(self, monkeypatch):
+        monkeypatch.setenv("DATA_BACKEND", "free")
+        from aeropredict import storage_factory
+
+        storage_factory.reset_backends()
+
+        cut_epoch = int(bfs.scheduled_to_cut_epoch("2026-12-14T09:30:00"))
+        ops_rows = [
+            {
+                "flight_type": "departures",
+                "aena_airport_iata": "MAD",
+                "flight_number": "IB1234",
+                "scheduled_local": "2026-12-14T09:30:00",
+                "estimated_local": "2026-12-14T09:45:00",
+                "airline_iata": "IB",
+                "other_airport_iata": "IBZ",
+            },
+            {
+                "icao_id": "LEMD",
+                "obs_time": cut_epoch - 600,
+                "temp": 12.0,
+                "dewp": 7.0,
+                "relh": 68.0,
+            },
+        ]
+        fakes = {
+            "ops": self._fake_backend(ops_rows),
+            "checkpoints": self._fake_backend(),
+            "feature_store": self._fake_backend(),
+        }
+        requested_groups: list[str] = []
+
+        def fake_backend(group):
+            requested_groups.append(group)
+            return fakes[group]
+
+        monkeypatch.setattr(bfs, "_backend", fake_backend)
+        monkeypatch.setattr(bfs, "get_icao_for_iata", lambda iata: "LEMD")
+
+        inserted = bfs._build_feature_store_free(dry_run=False, reset=False, force=False)
+
+        assert "ops" in requested_groups  # Fix: la fuente free es ops, no derived
+        assert inserted == 1
+        row = fakes["feature_store"].written[0]
+        assert row["aena_airport_iata"] == "MAD"
+        assert row["flight_number"] == "IB1234"
+        assert row["temperatura_metar"] == 12.0  # METAR unido por icao + cut time
+        assert row["retraso_minutos"] == 15.0
+        assert fakes["checkpoints"].checkpoint is True
+
+        storage_factory.reset_backends()
