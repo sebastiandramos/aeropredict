@@ -296,9 +296,9 @@ def test_silver_to_gold_entities_uses_factory_in_free_mode(
 
     assert module.main([]) == 0
     assert "ops" in calls
-    assert "derived" in calls
     assert "checkpoints" in calls
-    assert sinks["derived"].rows["derived"]
+    # Free mode: entidades ya en ops (una sola copia); derived ni se construye.
+    assert "derived" not in sinks
 
 
 def test_build_feature_store_uses_factory_in_free_mode(monkeypatch: pytest.MonkeyPatch) -> None:
