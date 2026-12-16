@@ -7,6 +7,7 @@ builders puros (sin Delta, sin Mongo) con fixtures pequeños y realistas.
 
 import importlib.util
 import json
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 
@@ -133,6 +134,34 @@ def test_build_metar_docs_parses_json_response_from_ops():
     assert docs[0]["obs_time"] == 1765707000
     assert docs[0]["temp"] == 12.0
     assert docs[0]["raw_ob"].startswith("METAR LEMD")
+
+
+def test_weather_docs_selected_by_fetched_at_not_flight_date():
+    """Un payload weather cubre un rango: el día de ingesta es fetched_at."""
+    module = _load_bronze_to_silver_module()
+    rows = [{
+        "source": "weather_openmeteo",
+        "endpoint": "https://api.open-meteo.com/v1/archive",
+        "params": json.dumps({"latitude": 40.4, "longitude": -3.7}),
+        "response": json.dumps({
+            "airport_code": "LEMD",
+            "hourly": {
+                "time": ["2026-12-15T10:00:00+00:00"],
+                "temperature_2m": [11.5],
+                "relative_humidity_2m": [70.0],
+                "dew_point_2m": [6.4],
+            },
+        }),
+        "flight_date": "2026-12-13",
+        "fetched_at": datetime(2026, 12, 15, 2, 28, tzinfo=UTC),
+    }]
+
+    docs = module._weather_docs_from_rows(rows, date(2026, 12, 15))
+
+    assert len(docs) == 1  # flight_date (12-13) no filtra; manda fetched_at
+    assert docs[0]["airport_code"] == "LEMD"
+    assert docs[0]["temperature_2m"] == 11.5
+    assert docs[0]["timestamp"] == "2026-12-15T10:00:00+00:00"
 
 
 def test_process_metar_rows_does_not_checkpoint_hours_without_docs(monkeypatch):

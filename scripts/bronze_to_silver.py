@@ -781,14 +781,20 @@ def _read_bronze_flights(
 
 
 def _row_matches_date(row: dict[str, Any], target_date: date_type) -> bool:
-    """Prefer the collector ``flight_date``; fall back to ``fetched_at``."""
-    raw_date = row.get("flight_date")
-    if raw_date:
-        return str(raw_date)[:10] == target_date.isoformat()
+    """Match raw weather payloads by ``fetched_at`` day.
+
+    Un payload de Open-Meteo cubre un *rango* de fechas (ventana del archive),
+    así que su ``flight_date`` es el inicio de esa ventana, no el día de
+    ingesta: la ruta medallion filtra Delta por ``fetched_at`` y free debe
+    usar la misma semántica.
+    """
     fetched_at = row.get("fetched_at")
     if isinstance(fetched_at, datetime):
         return fetched_at.date() == target_date
-    return isinstance(fetched_at, str) and fetched_at[:10] == target_date.isoformat()
+    if isinstance(fetched_at, str) and fetched_at[:10] == target_date.isoformat():
+        return True
+    raw_date = row.get("flight_date")
+    return bool(raw_date) and str(raw_date)[:10] == target_date.isoformat()
 
 
 def _weather_docs_from_rows(
