@@ -173,6 +173,44 @@ def _backend(group: str):
     return get_storage_backend(group)
 
 
+def _timestamp_to_epoch(value: Any) -> float | None:
+    """Epoch segundos desde un n�mero epoch o un string ISO-8601."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.timestamp()
+    return None
+
+
+def _normalize_weather_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Expone claves estilo METAR (obs_time/temp/dewp/relh) en filas Open-Meteo.
+
+    Los docs METAR ya las traen; las filas Open-Meteo llevan
+    ``timestamp``/``temperature_2m``/``relative_humidity_2m``/``dew_point_2m``.
+    Si falta ``dew_point_2m`` se deriva con Magnus (mismo fallback que la ruta
+    medallion de weather).
+    """
+    if row.get("obs_time") is not None:
+        return row
+    obs = _timestamp_to_epoch(row.get("timestamp"))
+    if obs is None:
+        return row
+    normalized = dict(row)
+    normalized["obs_time"] = obs
+    normalized["temp"] = row.get("temperature_2m")
+    normalized["relh"] = row.get("relative_humidity_2m")
+    normalized["dewp"] = row.get("dew_point_2m")
+    if normalized["dewp"] is None:
+        normalized["dewp"] = _magnus_dew_point(normalized["temp"], normalized["relh"])
+    return normalized
+
+
 def _index_weather_rows(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     """Agrupa filas METAR/weather por ICAO (icao_id o airport_code).
 
@@ -180,7 +218,8 @@ def _index_weather_rows(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, 
     de corte pasa de O(fuentes x departures) a O(1) con buckets peque�os.
     """
     index: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
+    for raw_row in rows:
+        row = _normalize_weather_row(raw_row)
         if row.get("obs_time") is None:
             continue
         key = row.get("icao_id") or row.get("airport_code")

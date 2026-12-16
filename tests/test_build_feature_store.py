@@ -913,3 +913,95 @@ class TestFreeFeatureStoreReadsOps:
         assert fakes["checkpoints"].checkpoint is True
 
         storage_factory.reset_backends()
+
+    def test_free_fallback_uses_open_meteo_when_no_metar(self, monkeypatch):
+        """Sin METAR, el corte usa la fila Open-Meteo (timestamp ISO + Magnus)."""
+        monkeypatch.setenv("DATA_BACKEND", "free")
+        from aeropredict import storage_factory
+
+        storage_factory.reset_backends()
+
+        ops_rows = [
+            {
+                "flight_type": "departures",
+                "aena_airport_iata": "MAD",
+                "flight_number": "IB1234",
+                "scheduled_local": "2026-12-14T09:30:00",
+                "estimated_local": "2026-12-14T09:45:00",
+                "airline_iata": "IB",
+                "other_airport_iata": "IBZ",
+            },
+            {
+                "airport_code": "LEMD",
+                "timestamp": "2026-12-14T08:00:00+00:00",
+                "temperature_2m": 11.5,
+                "relative_humidity_2m": 70.0,
+                "dew_point_2m": None,
+            },
+        ]
+        fakes = {
+            "ops": self._fake_backend(ops_rows),
+            "checkpoints": self._fake_backend(),
+            "feature_store": self._fake_backend(),
+        }
+        monkeypatch.setattr(bfs, "_backend", lambda group: fakes[group])
+        monkeypatch.setattr(bfs, "get_icao_for_iata", lambda iata: "LEMD")
+
+        inserted = bfs._build_feature_store_free(dry_run=False, reset=False, force=False)
+
+        assert inserted == 1
+        row = fakes["feature_store"].written[0]
+        assert row["temperatura_metar"] == 11.5
+        # dew_point_2m ausente → Magnus con (11.5, 70.0); debe ser < temp
+        assert row["punto_rocio_metar"] is not None
+        assert row["punto_rocio_metar"] < row["temperatura_metar"]
+        assert row["relh"] == 70.0
+
+        storage_factory.reset_backends()
+
+    def test_free_metar_wins_over_open_meteo_at_cut(self, monkeypatch):
+        """Con ambos, gana el METAR más reciente en/bajo el cut time."""
+        monkeypatch.setenv("DATA_BACKEND", "free")
+        from aeropredict import storage_factory
+
+        storage_factory.reset_backends()
+
+        cut_epoch = int(bfs.scheduled_to_cut_epoch("2026-12-14T09:30:00"))
+        ops_rows = [
+            {
+                "flight_type": "departures",
+                "aena_airport_iata": "MAD",
+                "flight_number": "IB1234",
+                "scheduled_local": "2026-12-14T09:30:00",
+                "estimated_local": "2026-12-14T09:45:00",
+                "airline_iata": "IB",
+                "other_airport_iata": "IBZ",
+            },
+            {
+                "airport_code": "LEMD",
+                "timestamp": "2026-12-14T08:00:00+00:00",
+                "temperature_2m": 11.5,
+                "relative_humidity_2m": 70.0,
+                "dew_point_2m": 6.4,
+            },
+            {
+                "icao_id": "LEMD",
+                "obs_time": cut_epoch - 300,
+                "temp": 9.0,
+                "dewp": 5.0,
+                "relh": 75.0,
+            },
+        ]
+        fakes = {
+            "ops": self._fake_backend(ops_rows),
+            "checkpoints": self._fake_backend(),
+            "feature_store": self._fake_backend(),
+        }
+        monkeypatch.setattr(bfs, "_backend", lambda group: fakes[group])
+        monkeypatch.setattr(bfs, "get_icao_for_iata", lambda iata: "LEMD")
+
+        assert bfs._build_feature_store_free(dry_run=False, reset=False, force=False) == 1
+        row = fakes["feature_store"].written[0]
+        assert row["temperatura_metar"] == 9.0  # METAR (08:25) > Open-Meteo (08:00)
+
+        storage_factory.reset_backends()
