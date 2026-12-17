@@ -113,3 +113,75 @@ def test_collect_weather_persists_airport_code_in_bronze_payload(monkeypatch):
         "el payload Bronze debe conservar airport_code para que "
         "bronze_to_silver._build_weather_docs genere documentos"
     )
+
+
+class FakeOpsWeather:
+    """Backend ops falso: max() para rangos, query() para _has_weather."""
+
+    def __init__(self, has_days):
+        self.has_days = has_days
+        self.queries: list[dict] = []
+        self.written: list[dict] = []
+
+    def max(self, group, column, filters):
+        assert group == "ops" and column == "flight_date"
+        return "2026-12-16"
+
+    def query(self, group, filters, projection, limit):
+        self.queries.append(dict(filters))
+        key = (filters.get("airport_code"), filters.get("flight_date"))
+        return [{"x": 1}] if key in self.has_days else []
+
+    def write_raw(self, group, rows, keys):
+        self.written.extend(rows)
+        return len(rows)
+
+
+def _free_weather_module(monkeypatch, fake_ops):
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    from aeropredict import storage_factory
+
+    storage_factory.reset_backends()
+    module = _load_collect_weather_module()
+    monkeypatch.setattr(module, "_backend", lambda group: fake_ops)
+    monkeypatch.setattr(module, "OpenMeteoAdapter", DummyAdapter)
+    return module
+
+
+def test_free_ranges_come_from_max_not_truncated_query(monkeypatch):
+    """Los rangos free usan MAX(flight_date); sin escaneo de 100k filas."""
+    fake_ops = FakeOpsWeather(has_days=set())
+    module = _free_weather_module(monkeypatch, fake_ops)
+
+    ranges = module._free_airport_date_ranges("LEAL")
+
+    assert ranges == [("LEAL", "2026-12-16", "2026-12-16")]
+    assert fake_ops.queries == []  # MAX, no query con LIMIT
+
+
+def test_free_skip_requires_full_range_so_end_day_gets_collected(monkeypatch):
+    """Si start tiene weather pero end no, se colecta (no se salta entero)."""
+    fake_ops = FakeOpsWeather(has_days={("LEAL", "2026-12-15")})
+    module = _free_weather_module(monkeypatch, fake_ops)
+
+    stats = module.collect_weather(
+        airport="LEAL", days_back=2, dry_run=False, delta_root="data/raw",
+    )
+
+    assert stats["weather_written"] == 1
+    assert stats["skipped"] == 0
+    assert fake_ops.written, "el payload del día end debe escribirse"
+
+
+def test_free_skip_when_full_range_already_has_weather(monkeypatch):
+    """Con start y end cubiertos, se salta (comportamiento idempotente)."""
+    fake_ops = FakeOpsWeather(has_days={("LEAL", "2026-12-15"), ("LEAL", "2026-12-16")})
+    module = _free_weather_module(monkeypatch, fake_ops)
+
+    stats = module.collect_weather(
+        airport="LEAL", days_back=2, dry_run=False, delta_root="data/raw",
+    )
+
+    assert stats["weather_written"] == 0
+    assert stats["skipped"] == 1
+    assert not fake_ops.written

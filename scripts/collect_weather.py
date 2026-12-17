@@ -56,28 +56,22 @@ def _write_free(icao: str, start: str, data: dict[str, Any]) -> int:
 
 
 def _free_airport_date_ranges(airport: str | None) -> list[tuple[str, str, str]]:
-    """Derive (icao, min, max) from ``ops`` flight rows in the routed backend."""
-    rows = _backend("ops").query(
-        "ops",
-        {},
-        ("est_departure_airport", "est_arrival_airport", "flight_date"),
-        100000,
-    )
-    ranges: dict[str, tuple[str, str]] = {}
-    for row in rows:
-        flight_date = str(row.get("flight_date") or "")[:10]
-        if not flight_date:
-            continue
-        for field in ("est_departure_airport", "est_arrival_airport"):
-            icao = row.get(field)
-            if not icao or icao not in AIRPORT_COORDS:
-                continue
-            if airport and icao != airport:
-                continue
-            icao = str(icao)
-            old_min, old_max = ranges.get(icao, (flight_date, flight_date))
-            ranges[icao] = (min(old_min, flight_date), max(old_max, flight_date))
-    return sorted((icao, mn, mx) for icao, (mn, mx) in ranges.items())
+    """Ventana (icao, start, end) a partir del máximo ``flight_date`` de ops.
+
+    Basta el extremo superior: ``collect_weather`` recorta hacia atrás con
+    ``days_back``. La versión anterior leía 100k filas de ops y calculaba
+    min/max en Python; al superar ops ese LIMIT el escaneo truncaba al bloque
+    más antiguo y los rangos quedaban congelados en la primera fecha promocionada.
+    """
+    ops = _backend("ops")
+    max_date = ops.max("ops", "flight_date", {})
+    if not max_date:
+        return []
+    end = str(max_date)[:10]
+    icaos = sorted(AIRPORT_COORDS)
+    if airport:
+        icaos = [icao for icao in icaos if icao == airport]
+    return [(icao, end, end) for icao in icaos]
 
 
 def _get_airport_date_ranges(
@@ -222,9 +216,11 @@ def collect_weather(
             total += 1
             continue
 
-        # Saltar si ya tenemos datos (salvo --force, para backfill de variables)
-        if not force and _has_weather(icao, start):
-            logger.info("  %s %s: ya existe (skip)", icao, start)
+        # Saltar solo si el rango completo ya tiene datos (salvo --force):
+        # comprobar únicamente ``start`` dejaba sin colectar el día ``end``
+        # en runs diarios (el run anterior ya cubrió ``start``).
+        if not force and _has_weather(icao, start) and _has_weather(icao, end):
+            logger.info("  %s %s..%s: ya existe (skip)", icao, start, end)
             skipped += 1
             total += 1
             continue
