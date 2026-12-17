@@ -41,8 +41,18 @@ def _backend(group: str):
 
 
 def _write_free(icao: str, start: str, data: dict[str, Any]) -> int:
-    """Write one weather payload to ``ops`` in the configured backend."""
-    params = {"latitude": data["latitude"], "longitude": data["longitude"]}
+    """Write one weather payload to ``ops`` in the configured backend.
+
+    ``params`` incluye la ventana de fechas: sin ella, el índice único
+    ``(source, endpoint, params)`` de ops colisiona con el payload del mismo
+    aeropuerto de una ventana anterior y el INSERT falla.
+    """
+    params = {
+        "latitude": data["latitude"],
+        "longitude": data["longitude"],
+        "start_date": data.get("start_date", start),
+        "end_date": data.get("end_date", start),
+    }
     row = {
         "source": _TABLE_NAME,
         "endpoint": "/v1/archive",
