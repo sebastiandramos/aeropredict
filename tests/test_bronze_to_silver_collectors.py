@@ -164,6 +164,28 @@ def test_weather_docs_selected_by_fetched_at_not_flight_date():
     assert docs[0]["timestamp"] == "2026-12-15T10:00:00+00:00"
 
 
+def test_raw_flight_dates_uses_max_not_truncated_query(monkeypatch):
+    """La fecha a procesar en free sale de MAX(ingestion_date), no de un scan LIMIT 100k."""
+    module = _load_bronze_to_silver_module()
+    queries: list[int] = []
+
+    class FakeRaw:
+        def max(self, group, column, filters):
+            assert group == "raw" and column == "ingestion_date"
+            return "2026-12-17"
+
+        def query(self, group, filters, projection, limit):
+            queries.append(limit)
+            return []
+
+    monkeypatch.setattr(module, "_backend", lambda group: FakeRaw())
+
+    dates = module._raw_flight_dates()
+
+    assert dates == [date(2026, 12, 17)]
+    assert queries == []  # MAX, sin scan con LIMIT
+
+
 def test_process_metar_rows_does_not_checkpoint_hours_without_docs(monkeypatch):
     """Horas con filas pero 0 docs no se checkpointean (reintento en el siguiente run)."""
     from datetime import UTC, datetime

@@ -324,12 +324,15 @@ def _free_flight_doc(flight: Flight) -> dict[str, Any]:
 
 
 def _raw_flight_dates() -> list[date_type]:
-    rows = _backend("raw").query("raw", {}, ("ingestion_date",), 100000)
-    return sorted({
-        date_type.fromisoformat(str(row["ingestion_date"])[:10])
-        for row in rows
-        if row.get("ingestion_date")
-    })
+    """Fecha de ingesta más reciente del backend ``raw`` (free).
+
+    ``query`` con LIMIT 100000 truncaba al bloque más antiguo cuando ``raw``
+    superara ese tamaño; el máximo se resuelve con una única consulta MAX.
+    """
+    max_date = _backend("raw").max("raw", "ingestion_date", {})
+    if not max_date:
+        return []
+    return [date_type.fromisoformat(str(max_date)[:10])]
 
 
 def _build_weather_docs(payload: dict[str, Any]) -> list[dict[str, Any]]:
