@@ -329,11 +329,29 @@ class TursoBackend:
         ).fetchone()
         if row is None:
             return 0
-        count = int(row["c"] if _row_supports_mapping(row) else row[0])
-        if count:
+        deleted = int(row["c"] if _row_supports_mapping(row) else row[0])
+        if deleted:
             conn.execute(f"DELETE FROM {_quote(table)}{where}", (cutoff,))
             conn.commit()
-        return count
+        if self.retention_group == "ops" and {"fetched_at", "response"} <= present:
+            # Raw collector payloads carry no scheduled_local; prune them by
+            # fetch time so hourly snapshots do not accumulate forever.
+            # fetched_at values are ISO strings, so the date cutoff compares
+            # lexicographically and rows on the cutoff day are kept.
+            raw_where = (
+                f" WHERE {_quote('response')} IS NOT NULL"
+                f" AND {_quote('fetched_at')} < ?"
+            )
+            row = conn.execute(
+                f"SELECT COUNT(*) AS c FROM {_quote(table)}{raw_where}", (cutoff,)
+            ).fetchone()
+            if row is not None:
+                raw_deleted = int(row["c"] if _row_supports_mapping(row) else row[0])
+                if raw_deleted:
+                    conn.execute(f"DELETE FROM {_quote(table)}{raw_where}", (cutoff,))
+                    conn.commit()
+                    deleted += raw_deleted
+        return deleted
 
     def write_aggregate(self, group: str, rows: list[dict], key_fields: tuple[str, ...]) -> int:
         return self._upsert_rows(group, rows, key_fields)

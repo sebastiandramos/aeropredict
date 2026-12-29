@@ -132,6 +132,40 @@ def test_delete_older_than_ops_uses_scheduled_local():
     assert b.query("ops", {}, ("flight_number",), 10) == [{"flight_number": "cutoff"}]
 
 
+def test_delete_older_than_ops_prunes_raw_payloads_by_fetched_at():
+    b = make_backend()
+    b.retention_group = "ops"
+    b.write_raw(
+        "ops",
+        [
+            {
+                "tag": "old-raw",
+                "response": "[]",
+                "fetched_at": "2026-11-20T09:00:00+00:00",
+                "scheduled_local": None,
+            },
+            {
+                "tag": "cutoff-raw",
+                "response": "[]",
+                "fetched_at": "2026-11-22T09:00:00+00:00",
+                "scheduled_local": None,
+            },
+            {
+                "tag": "old-entity",
+                "response": None,
+                "fetched_at": "2026-11-20T09:00:00+00:00",
+                "scheduled_local": "2026-11-21",
+            },
+        ],
+        ("tag",),
+    )
+
+    # Two independent prunes: the entity doc by scheduled_local and the raw
+    # payload by fetched_at. The cutoff-day payload survives (ISO compare).
+    assert b.delete_older_than("2026-11-22") == 2
+    assert b.query("ops", {}, ("tag",), 10) == [{"tag": "cutoff-raw"}]
+
+
 def test_delete_older_than_rejects_unowned_group_before_connecting():
     def fail_connect():
         raise AssertionError("no connection for an unowned group")

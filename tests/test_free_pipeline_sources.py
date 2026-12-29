@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+from aeropredict.sources.aena_infovuelos import AENA_FLIGHTS_ENDPOINT
 from aeropredict.storage_factory import _backends, reset_backends
 from aeropredict.storage_turso import TursoBackend, apply_schema
 
@@ -107,9 +108,12 @@ def _write_raw_flights(backend: TursoBackend, flights: list[dict[str, Any]]) -> 
 
 
 def _ops_row(source: str, params: dict[str, Any], response: Any, fetched_at: str) -> dict[str, Any]:
+    # Free promotion filters AENA raw payloads by endpoint in SQL (entity docs
+    # share the source but carry none), so seed the real collector endpoint.
+    endpoint = AENA_FLIGHTS_ENDPOINT if source == "aena_infovuelos" else f"free://{source}"
     return {
         "source": source,
-        "endpoint": f"free://{source}",
+        "endpoint": endpoint,
         "params": json.dumps(params, sort_keys=True, default=str),
         "response": json.dumps(response, ensure_ascii=False, default=str),
         "fetched_at": fetched_at,

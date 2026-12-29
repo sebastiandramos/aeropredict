@@ -68,7 +68,7 @@ from aeropredict.opensky.storage_silver import (
 from aeropredict.opensky.storage_silver import (
     close as close_silver,
 )
-from aeropredict.sources.aena_infovuelos import AenaInfovuelosAdapter
+from aeropredict.sources.aena_infovuelos import AENA_FLIGHTS_ENDPOINT, AenaInfovuelosAdapter
 from aeropredict.sources.airport_codes import get_icao_for_iata
 from aeropredict.validators import validate_flights, validate_weather
 
@@ -306,7 +306,13 @@ def _free_ops_rows(source: str) -> list[dict[str, Any]]:
     Collectors and transformed entities share the ``ops`` table and can both
     carry a ``source`` value. The raw-payload markers distinguish them.
     """
-    rows = _backend("ops").query("ops", {"source": source}, (), 100000)
+    filters: dict[str, Any] = {"source": source}
+    if source == "aena_infovuelos":
+        # Entity docs share this source but carry no endpoint; filtering by
+        # the collector endpoint in SQL keeps the LIMIT scan on raw payload
+        # rows even as entity docs accumulate past the limit.
+        filters["endpoint"] = AENA_FLIGHTS_ENDPOINT
+    rows = _backend("ops").query("ops", filters, (), 100000)
     selected: list[dict[str, Any]] = []
     for row in rows:
         if not all(row.get(marker) is not None for marker in _RAW_PAYLOAD_MARKERS):

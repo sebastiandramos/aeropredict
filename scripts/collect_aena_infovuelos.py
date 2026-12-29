@@ -238,6 +238,11 @@ def collect(
     for batch in raw_batches:
         params = {"airport": batch["airport"], "flightType": batch["flight_type"]}
         if free:
+            # Hour-scoped upsert key: the raw payloads table is keyed by
+            # (source, endpoint, params), so the next hourly snapshot for the
+            # same airport/type must land as its own row instead of
+            # overwriting this payload before promotion can read it.
+            params["snapshot_hour"] = batch["snapshot_at_utc"][:13]
             _write_free(params, batch["flights"])
         else:
             write_raw_json(
