@@ -73,6 +73,53 @@ def _write_free(table: str, filename: str, params: dict[str, Any], text: str) ->
     return _backend("ops").write_raw("ops", [row], _BRONZE_KEYS)
 
 
+# OurAirports rows are reference data that barely changes between weekly
+# runs; fingerprinting stored rows lets the free sync skip unchanged ones
+# instead of upserting ~136k rows (times every ops index) every Monday.
+_ENTITY_SCAN_BATCH = 5000
+
+
+def _entity_fingerprint(row: dict[str, Any]) -> str:
+    """Stable content fingerprint of a stored or fresh entity row."""
+    payload = {
+        str(key): (int(value) if isinstance(value, bool) else value)
+        for key, value in row.items()
+        if key != "_rowid" and value is not None
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _entity_key(row: dict[str, Any], key_fields: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(
+        "" if row.get(field) is None else str(row.get(field)) for field in key_fields
+    )
+
+
+def _load_entity_fingerprints(
+    backend: Any, filename: str, key_fields: tuple[str, ...]
+) -> dict[tuple[str, ...], set[str]]:
+    """Index stored rows of one dataset by entity key -> fingerprints."""
+    fingerprints: dict[tuple[str, ...], set[str]] = {}
+    for row in backend.iterate("ops", {"entity": filename}, _ENTITY_SCAN_BATCH):
+        fingerprints.setdefault(_entity_key(row, key_fields), set()).add(
+            _entity_fingerprint(row)
+        )
+    return fingerprints
+
+
+def _filter_unchanged_entity_rows(
+    rows: list[dict[str, Any]],
+    key_fields: tuple[str, ...],
+    existing: dict[tuple[str, ...], set[str]],
+) -> list[dict[str, Any]]:
+    """Return only rows whose content is not already stored for that key."""
+    return [
+        row
+        for row in rows
+        if _entity_fingerprint(row) not in existing.get(_entity_key(row, key_fields), set())
+    ]
+
+
 # Nombre lógico -> (tabla Delta, nombre del parser, nombre del writer Mongo).
 # Los nombres se resuelven en runtime (_resolve) para que los tests puedan
 # monkeypatchar parser y writer, y para que el fallo graceful de Mongo
@@ -219,10 +266,19 @@ def collect_ourairports(
             if not records:
                 continue
             if _is_free_mode():
+                backend = _backend("ops")
+                key_fields = _ENTITY_KEYS[filename]
                 rows = [{**record, "entity": filename} for record in records]
-                mongo_total += _backend("ops").upsert_entity(
-                    "ops", rows, _ENTITY_KEYS[filename]
-                )
+                existing = _load_entity_fingerprints(backend, filename, key_fields)
+                changed = _filter_unchanged_entity_rows(rows, key_fields, existing)
+                skipped = len(rows) - len(changed)
+                if skipped:
+                    logger.info(
+                        "OurAirports %s: %d/%d filas sin cambios omitidas (dedupe)",
+                        filename, skipped, len(rows),
+                    )
+                if changed:
+                    mongo_total += backend.upsert_entity("ops", changed, key_fields)
                 continue
             mongo_writer = _resolve(_DATASETS[filename][2])
             try:

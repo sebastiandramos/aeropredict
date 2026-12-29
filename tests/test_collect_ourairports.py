@@ -424,6 +424,91 @@ def test_collect_ourairports_writes_mongo_normalized(tmp_path, monkeypatch):
     assert "_id" not in captured["runways"][0]
 
 
+class _OurAirportsFreeSink:
+    """Backend double for the free-mode OurAirports sync (group ``ops``)."""
+
+    def __init__(self, stored_rows):
+        self._stored = stored_rows
+        self.raw_writes = []
+        self.upserts = []
+
+    def write_raw(self, group, rows, key_fields):
+        self.raw_writes.append((group, rows, key_fields))
+        return len(rows)
+
+    def iterate(self, group, filters, batch_size):
+        entity = filters.get("entity")
+        for row in self._stored:
+            if row.get("entity") == entity:
+                yield dict(row)
+
+    def upsert_entity(self, group, rows, key_fields):
+        self.upserts.append((group, [dict(r) for r in rows], key_fields))
+        return len(rows)
+
+
+def test_entity_fingerprint_ignores_rowid_and_nulls():
+    module = _load_collect_module()
+    fresh = {"ident": "LEMD", "entity": "airports", "name": "Madrid"}
+    stored = {**fresh, "_rowid": 42, "endpoint": None}
+    assert module._entity_fingerprint(fresh) == module._entity_fingerprint(stored)
+    changed = {**fresh, "name": "Madrid-Barajas"}
+    assert module._entity_fingerprint(fresh) != module._entity_fingerprint(changed)
+
+
+def test_filter_unchanged_entity_rows_keeps_new_and_changed():
+    module = _load_collect_module()
+    stored = [{"ident": "LEMD", "entity": "airports", "name": "Madrid", "_rowid": 7}]
+    sink = _OurAirportsFreeSink(stored)
+    existing = module._load_entity_fingerprints(sink, "airports", ("ident",))
+    rows = [
+        {"ident": "LEMD", "entity": "airports", "name": "Madrid"},      # unchanged
+        {"ident": "LEMD", "entity": "airports", "name": "Other"},       # changed
+        {"ident": "LEBL", "entity": "airports", "name": "Barcelona"},   # new
+    ]
+    changed = module._filter_unchanged_entity_rows(rows, ("ident",), existing)
+    assert [r["ident"] for r in changed] == ["LEMD", "LEBL"]
+    assert changed[0]["name"] == "Other"
+
+
+def test_collect_ourairports_free_skips_unchanged_rows(tmp_path, monkeypatch):
+    """Free mode: rows stored with identical content are not re-upserted."""
+    module = _load_collect_module()
+    fixtures = {"airports": AIRPORTS_CSV, "runways": RUNWAYS_CSV}
+
+    def fake_download_ourairports(dest_dir, files=None):
+        names = files or list(ourairports.OURAIRPORTS_FILES)
+        return [
+            {
+                "filename": name,
+                "url": ourairports.ourairports_url(name),
+                "path": _fixture_path(tmp_path, f"{name}.csv", fixtures[name]),
+            }
+            for name in names
+        ]
+
+    monkeypatch.setattr(module, "download_ourairports", fake_download_ourairports)
+    monkeypatch.setattr(module, "_is_free_mode", lambda: True)
+
+    # Stored airports exactly as read back from Turso (with _rowid and
+    # unrelated NULL columns); runways not stored yet.
+    parsed_airports = module.parse_airports_csv(AIRPORTS_CSV)
+    stored = [
+        {**rec, "entity": "airports", "_rowid": i + 1, "endpoint": None}
+        for i, rec in enumerate(parsed_airports)
+    ]
+    sink = _OurAirportsFreeSink(stored)
+    monkeypatch.setattr(module, "_backend", lambda group: sink)
+
+    stats = module.collect_ourairports(delta_root="data/raw")
+
+    upserted_entities = [rows[0]["entity"] for _g, rows, _k in sink.upserts]
+    assert upserted_entities == ["runways"]
+    assert stats["mongo_written"] == 3
+    assert stats["airports"] == 5
+    assert stats["runways"] == 3
+
+
 @pytest.mark.usefixtures("medallion_mode")
 def test_collect_ourairports_mongo_unavailable_does_not_fail_run(
     tmp_path, monkeypatch, caplog,

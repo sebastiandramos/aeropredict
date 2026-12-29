@@ -459,29 +459,29 @@ def test_aena_dedupe_wiring_skips_unchanged_in_free_mode(
     assert done == ["2026-12-29T09:00", "2026-12-29T10:00"]
 
 
-class _OpsQuerySink:
-    """Double recording the filters passed to ``query``."""
+class _OpsIterSink:
+    """Double recording the filters passed to ``iterate``."""
 
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = list(rows)
         self.filters: dict[str, Any] | None = None
 
-    def query(
-        self, group: str, filters: dict, columns: tuple[str, ...], limit: int
-    ) -> list[dict[str, Any]]:
+    def iterate(
+        self, group: str, filters: dict, batch_size: int
+    ) -> Iterator[dict[str, Any]]:
         self.filters = filters
-        return [dict(row) for row in self.rows[:limit]]
+        yield from (dict(row) for row in self.rows)
 
 
 def test_free_ops_rows_aena_filters_by_endpoint_in_sql(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Entity docs share source=aena_infovuelos but carry no endpoint; the SQL
-    # filter keeps the LIMIT scan on raw payload rows.
+    # filter keeps the full scan on raw payload rows.
     monkeypatch.setenv("DATA_BACKEND", "free")
     reset_backends()
     module = _load_script("bronze_to_silver")
-    sink = _OpsQuerySink([_raw_aena_row()])
+    sink = _OpsIterSink([_raw_aena_row()])
     monkeypatch.setattr(module, "_backend", lambda group: sink)
 
     rows = module._free_ops_rows("aena_infovuelos")
