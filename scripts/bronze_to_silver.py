@@ -134,6 +134,78 @@ def _aena_doc_id(doc: dict[str, Any]) -> str:
     return "|".join("" if part is None else str(part) for part in parts)
 
 
+# --- AENA dedupe (free mode) ---------------------------------------------------
+# AENA snapshots repeat ~13.5k flight docs on every promotion and each doc's
+# ``_id`` is snapshot-scoped, so each run inserted brand-new rows into the
+# Turso ``ops`` table. Turso bills one row-write per index entry and ``ops``
+# carries a unique index per entity, so snapshot churn dominated the
+# rows-written quota. In free mode we skip docs whose content fingerprint is
+# already stored for the same flight: the stored row represents that state.
+_AENA_FLIGHT_KEY_FIELDS = (
+    "query_airport_iata",
+    "query_flight_type",
+    "flight_number",
+    "scheduled_local",
+)
+_AENA_FINGERPRINT_EXCLUDE = frozenset({
+    "_id",
+    "_rowid",
+    "snapshot_at_utc",
+    "fetched_at",
+    "endpoint",
+    "params",
+    "response",
+})
+
+
+def _aena_flight_key(doc: dict[str, Any]) -> tuple[str, ...]:
+    """Stable identity of one AENA flight across snapshots."""
+    return tuple(
+        "" if doc.get(field) is None else str(doc.get(field))
+        for field in _AENA_FLIGHT_KEY_FIELDS
+    )
+
+
+def _aena_fingerprint(doc: dict[str, Any]) -> str:
+    """Content fingerprint ignoring snapshot/ingestion metadata.
+
+    ``None`` values are dropped so a freshly normalized doc (keys absent)
+    matches its stored row (same columns present but NULL).
+    """
+    payload: dict[str, Any] = {}
+    for key, value in doc.items():
+        if key in _AENA_FINGERPRINT_EXCLUDE or value is None:
+            continue
+        payload[str(key)] = int(value) if isinstance(value, bool) else value
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _filter_unchanged_aena_docs(
+    docs: list[dict[str, Any]],
+    existing: dict[tuple[str, ...], set[str]],
+) -> list[dict[str, Any]]:
+    """Return only docs whose content is not already stored for that flight."""
+    return [
+        doc
+        for doc in docs
+        if _aena_fingerprint(doc) not in existing.get(_aena_flight_key(doc), set())
+    ]
+
+
+def _load_aena_fingerprints(backend: Any) -> dict[tuple[str, ...], set[str]]:
+    """Index stored AENA entity docs in ``ops`` by flight key -> fingerprints.
+
+    Raw collector payloads (``response`` present) are not entity docs and are
+    skipped, as are rows without ``_id`` (not promoted AENA documents).
+    """
+    fingerprints: dict[tuple[str, ...], set[str]] = {}
+    for row in backend.iterate("ops", {"source": "aena_infovuelos"}, 1000):
+        if row.get("response") is not None or row.get("_id") is None:
+            continue
+        fingerprints.setdefault(_aena_flight_key(row), set()).add(_aena_fingerprint(row))
+    return fingerprints
+
+
 def _write_silver_entity(name: str, docs: list[dict[str, Any]]) -> int:
     """Write transformed documents to exactly one backend."""
     if _is_free_mode():
@@ -1130,6 +1202,12 @@ def _process_aena_hours(
     siguiente ejecución. Devuelve el número de horas fallidas.
     """
     failures = 0
+    # Free mode: load stored AENA fingerprints once so unchanged docs are not
+    # re-inserted on every snapshot (Turso rows-written quota). Medallion keeps
+    # the Mongo write path untouched.
+    fingerprints: dict[tuple[str, ...], set[str]] | None = None
+    if _is_free_mode() and not dry_run and pending_hours:
+        fingerprints = _load_aena_fingerprints(_backend("ops"))
     for hour in pending_hours:
         hour_key = hour.strftime("%Y-%m-%dT%H:00")
         try:
@@ -1137,7 +1215,24 @@ def _process_aena_hours(
             if dry_run:
                 logger.info("hour=%s rows=%d (dry-run)", hour_key, len(docs))
                 continue
-            _write_silver_entity("aena_infovuelos", docs)
+            if fingerprints is not None:
+                pending = _filter_unchanged_aena_docs(docs, fingerprints)
+                if len(pending) < len(docs):
+                    logger.info(
+                        "hour=%s rows=%d skipped_unchanged=%d (aena dedupe)",
+                        hour_key,
+                        len(docs),
+                        len(docs) - len(pending),
+                    )
+                docs = pending
+                if docs:
+                    _write_silver_entity("aena_infovuelos", docs)
+                    for doc in docs:
+                        fingerprints.setdefault(_aena_flight_key(doc), set()).add(
+                            _aena_fingerprint(doc)
+                        )
+            else:
+                _write_silver_entity("aena_infovuelos", docs)
             _add_checkpoint_value(CHECKPOINT_COLLECTION_AENA, hour_key)
         except Exception as exc:
             failures += 1

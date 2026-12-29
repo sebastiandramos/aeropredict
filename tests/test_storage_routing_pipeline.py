@@ -329,3 +329,131 @@ def test_build_feature_store_uses_factory_in_free_mode(monkeypatch: pytest.Monke
     assert "feature_store" in calls
     assert "checkpoints" in calls
     assert len(sinks["feature_store"].rows["feature_store"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# AENA dedupe (free mode): unchanged snapshot docs must not be re-inserted.
+# ---------------------------------------------------------------------------
+
+
+def _aena_doc(**overrides: Any) -> dict[str, Any]:
+    doc: dict[str, Any] = {
+        "source": "aena_infovuelos",
+        "query_airport_iata": "MAD",
+        "query_flight_type": "departures",
+        "flight_type": "departures",
+        "flight_number": "IB123",
+        "scheduled_local": "2026-12-29T10:05:00",
+        "scheduled_date": "29/12/2026",
+        "scheduled_time": "10:05:00",
+        "status": "A tiempo",
+        "gate_first": "T4",
+        "snapshot_at_utc": "2026-12-29T08:00:00",
+        "_id": "2026-12-29T08:00:00|MAD|departures|IB123|2026-12-29T10:05:00",
+    }
+    doc.update(overrides)
+    return doc
+
+
+def test_aena_fingerprint_ignores_snapshot_metadata() -> None:
+    module = _load_script("bronze_to_silver")
+    fresh = _aena_doc(
+        snapshot_at_utc="2026-12-29T09:00:00",
+        _id="2026-12-29T09:00:00|MAD|departures|IB123|2026-12-29T10:05:00",
+        fetched_at="2026-12-29T09:00:00+00:00",
+    )
+    assert module._aena_fingerprint(fresh) == module._aena_fingerprint(_aena_doc())
+
+
+def test_aena_fingerprint_matches_stored_row_with_null_columns() -> None:
+    module = _load_script("bronze_to_silver")
+    stored = _aena_doc(estimated_local=None, terminal=None, response=None)
+    fresh = _aena_doc(snapshot_at_utc="2026-12-29T09:00:00")
+    del fresh["_id"]
+    assert module._aena_fingerprint(fresh) == module._aena_fingerprint(stored)
+
+
+def test_aena_fingerprint_differs_when_content_changes() -> None:
+    module = _load_script("bronze_to_silver")
+    changed = _aena_doc(status="Retrasado", snapshot_at_utc="2026-12-29T09:00:00")
+    assert module._aena_fingerprint(changed) != module._aena_fingerprint(_aena_doc())
+
+
+def test_aena_filter_unchanged_docs_keeps_changed_and_new() -> None:
+    module = _load_script("bronze_to_silver")
+    existing = module._load_aena_fingerprints(
+        _SinkWithRows([_aena_doc(), _raw_aena_row(), _row_without_id()])
+    )
+    unchanged = _aena_doc(snapshot_at_utc="2026-12-29T09:00:00")
+    changed = _aena_doc(status="Retrasado", snapshot_at_utc="2026-12-29T09:00:00")
+    new_flight = _aena_doc(flight_number="UX456", snapshot_at_utc="2026-12-29T09:00:00")
+    kept = module._filter_unchanged_aena_docs([unchanged, changed, new_flight], existing)
+    assert kept == [changed, new_flight]
+
+
+def _raw_aena_row() -> dict[str, Any]:
+    return {
+        "source": "aena_infovuelos",
+        "endpoint": "https://example.invalid/flights",
+        "params": "{}",
+        "response": '[{"numVuelo": "123"}]',
+        "fetched_at": "2026-12-29T09:00:00+00:00",
+        "_id": None,
+    }
+
+
+def _row_without_id() -> dict[str, Any]:
+    row = _aena_doc()
+    row["_id"] = None
+    return row
+
+
+class _SinkWithRows(FakeSink):
+    """FakeSink pre-seeded with ops rows for the fingerprint loader."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        super().__init__()
+        self.rows["ops"] = list(rows)
+
+
+def test_aena_dedupe_wiring_skips_unchanged_in_free_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    reset_backends()
+    module = _load_script("bronze_to_silver")
+    sink = _SinkWithRows([_aena_doc(), _raw_aena_row()])
+    monkeypatch.setattr(module, "_backend", lambda group: sink)
+
+    unchanged = _aena_doc(snapshot_at_utc="2026-12-29T09:00:00")
+    del unchanged["_id"]
+    changed = _aena_doc(status="Retrasado", snapshot_at_utc="2026-12-29T09:00:00")
+    del changed["_id"]
+    new_flight = _aena_doc(flight_number="UX456", snapshot_at_utc="2026-12-29T09:00:00")
+    del new_flight["_id"]
+    docs_by_hour = {
+        datetime(2026, 12, 29, 9, tzinfo=UTC): [unchanged, changed, new_flight],
+        datetime(2026, 12, 29, 10, tzinfo=UTC): [
+            _aena_doc(status="Retrasado", snapshot_at_utc="2026-12-29T10:00:00"),
+            _aena_doc(
+                flight_number="UX456", snapshot_at_utc="2026-12-29T10:00:00"
+            ),
+        ],
+    }
+    for docs in docs_by_hour.values():
+        for doc in docs:
+            doc.pop("_id", None)
+    monkeypatch.setattr(
+        module,
+        "_read_bronze_aena_infovuelos",
+        lambda root, hour: docs_by_hour[hour],
+    )
+
+    hours = [datetime(2026, 12, 29, 9, tzinfo=UTC), datetime(2026, 12, 29, 10, tzinfo=UTC)]
+    assert module._process_aena_hours("unused", hours, dry_run=False) == 0
+
+    written = sink.rows["ops"][2:]  # first two are the seeded rows
+    assert [row["flight_number"] for row in written] == ["IB123", "UX456"]
+    assert written[0]["status"] == "Retrasado"
+    done = sink.checkpoints[(module.CHECKPOINT_COLLECTION_AENA, "dates_done")]
+    assert done == ["2026-12-29T09:00", "2026-12-29T10:00"]
