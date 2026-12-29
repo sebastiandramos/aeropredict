@@ -457,3 +457,37 @@ def test_aena_dedupe_wiring_skips_unchanged_in_free_mode(
     assert written[0]["status"] == "Retrasado"
     done = sink.checkpoints[(module.CHECKPOINT_COLLECTION_AENA, "dates_done")]
     assert done == ["2026-12-29T09:00", "2026-12-29T10:00"]
+
+
+class _OpsQuerySink:
+    """Double recording the filters passed to ``query``."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows = list(rows)
+        self.filters: dict[str, Any] | None = None
+
+    def query(
+        self, group: str, filters: dict, columns: tuple[str, ...], limit: int
+    ) -> list[dict[str, Any]]:
+        self.filters = filters
+        return [dict(row) for row in self.rows[:limit]]
+
+
+def test_free_ops_rows_aena_filters_by_endpoint_in_sql(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Entity docs share source=aena_infovuelos but carry no endpoint; the SQL
+    # filter keeps the LIMIT scan on raw payload rows.
+    monkeypatch.setenv("DATA_BACKEND", "free")
+    reset_backends()
+    module = _load_script("bronze_to_silver")
+    sink = _OpsQuerySink([_raw_aena_row()])
+    monkeypatch.setattr(module, "_backend", lambda group: sink)
+
+    rows = module._free_ops_rows("aena_infovuelos")
+
+    assert sink.filters == {
+        "source": "aena_infovuelos",
+        "endpoint": module.AENA_FLIGHTS_ENDPOINT,
+    }
+    assert len(rows) == 1
