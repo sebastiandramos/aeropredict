@@ -493,21 +493,37 @@ class TursoBackend:
         if not self._table_exists(table):
             return iter(())
         where, params = self._where(filters)
-        offset = 0
+        # Keyset pagination on the guaranteed ``_rowid`` column: each page
+        # resumes strictly after the last rowid seen, staying linear in the
+        # table size (OFFSET rescans from the top on every page).
+        last_rowid: Any = None
         while True:
+            page_where = where
+            page_params = params
+            if last_rowid is not None:
+                condition = f'{_quote("_rowid")} > ?'
+                page_where = f"{where} AND {condition}" if where else f" WHERE {condition}"
+                page_params = (*params, last_rowid)
             cursor = conn.execute(
-                f"SELECT * FROM {_quote(table)}{where} LIMIT ? OFFSET ?",
-                (*params, batch, offset),
+                f'SELECT *, "_rowid" AS "__kr" FROM {_quote(table)}{page_where}'
+                ' ORDER BY "_rowid" LIMIT ?',
+                (*page_params, batch),
             )
             names = self._cursor_columns(cursor)
             rows = cursor.fetchall()
             if not rows:
                 break
+            kr_index = names.index("__kr") if "__kr" in names else None
             for row in rows:
-                yield self._row_to_dict(row, (), names)
+                data = self._row_to_dict(row, (), names)
+                data.pop("__kr", None)
+                yield data
+            if kr_index is None:
+                break
+            last = rows[-1]
+            last_rowid = last["__kr"] if _row_supports_mapping(last) else last[kr_index]
             if len(rows) < batch:
                 break
-            offset += batch
 
     def _table_exists(self, table: str) -> bool:
         conn = self._connect()

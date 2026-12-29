@@ -19,6 +19,22 @@ def test_upsert_is_idempotent():
     assert b.upsert_entity("ops", [row], ("flight_date", "icao24")) == 1
     assert b.count("ops", {"flight_date": "2026-11-29"}) == 1
 
+def test_iterate_keyset_pages_in_rowid_order():
+    b = make_backend()
+    b.write_raw("raw", [
+        {"flight_date": "2026-11-28", "icao24": "a"},
+        {"flight_date": "2026-11-29", "icao24": "b"},
+        {"flight_date": "2026-11-29", "icao24": "c"},
+        {"flight_date": "2026-11-30", "icao24": "d"},
+        {"flight_date": "2026-11-30", "icao24": "e"},
+    ], ("flight_date", "icao24"))
+    rows = list(b.iterate("raw", {}, 2))
+    assert [row["icao24"] for row in rows] == ["a", "b", "c", "d", "e"]
+    # The internal keyset alias must not leak into yielded dicts.
+    assert all("__kr" not in row for row in rows)
+    filtered = list(b.iterate("raw", {"flight_date": "2026-11-29"}, 1))
+    assert [row["icao24"] for row in filtered] == ["b", "c"]
+
 def test_query_filters_by_date():
     b = make_backend()
     b.write_raw("raw", [

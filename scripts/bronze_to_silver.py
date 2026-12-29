@@ -199,7 +199,7 @@ def _load_aena_fingerprints(backend: Any) -> dict[tuple[str, ...], set[str]]:
     skipped, as are rows without ``_id`` (not promoted AENA documents).
     """
     fingerprints: dict[tuple[str, ...], set[str]] = {}
-    for row in backend.iterate("ops", {"source": "aena_infovuelos"}, 1000):
+    for row in backend.iterate("ops", {"source": "aena_infovuelos"}, 5000):
         if row.get("response") is not None or row.get("_id") is None:
             continue
         fingerprints.setdefault(_aena_flight_key(row), set()).add(_aena_fingerprint(row))
@@ -309,10 +309,12 @@ def _free_ops_rows(source: str) -> list[dict[str, Any]]:
     filters: dict[str, Any] = {"source": source}
     if source == "aena_infovuelos":
         # Entity docs share this source but carry no endpoint; filtering by
-        # the collector endpoint in SQL keeps the LIMIT scan on raw payload
-        # rows even as entity docs accumulate past the limit.
+        # the collector endpoint in SQL keeps the scan on raw payload rows
+        # even as entity docs accumulate.
         filters["endpoint"] = AENA_FLIGHTS_ENDPOINT
-    rows = _backend("ops").query("ops", filters, (), 100000)
+    # Full scan via keyset iterate: a fixed LIMIT silently truncated any
+    # source whose stored rows exceeded it.
+    rows = list(_backend("ops").iterate("ops", filters, 5000))
     selected: list[dict[str, Any]] = []
     for row in rows:
         if not all(row.get(marker) is not None for marker in _RAW_PAYLOAD_MARKERS):
