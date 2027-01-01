@@ -11,7 +11,7 @@ name: Pipeline de extracción diaria
 # 2) Bronze → Silver: promote Bronze data a los backends free (Turso ops)
 # 3) Silver → Gold (flights): agrega vuelos en tablas analíticas
 # 4) Entity sync: copia entidades raw (flights, aircraft, weather) a Derived
-# 5) Feature store: construye la tabla feature_store y aplica retención free
+# 5) Feature store: construye la tabla feature_store (sin retención: no se borran datos)
 #
 # Modo de almacenamiento: DATA_BACKEND=free — una sola copia lógica por fila,
 # sin Mongo Silver ni Postgres Gold en la ruta diaria (ver docs/superpowers).
@@ -186,10 +186,5 @@ jobs:
       - uses: dopplerhq/cli-action@v3
       - name: Build feature_store (Turso)
         run: doppler run -- python scripts/build_feature_store.py
-        env:
-          DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
-      - name: Aplicar retención free (raw 30d / AENA 7d)
-        continue-on-error: true
-        run: doppler run -- python scripts/apply_free_retention.py
         env:
           DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
